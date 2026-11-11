@@ -1,9 +1,9 @@
 /**
  * Host half of the Copilot2Copilot bridge.
  *
- * Speaks the same relay protocol as the VS Code extension (protocol v6):
- * one WebSocket per Harness, hello with a self profile, presence/room/memory
- * control plane, and message/reply envelopes routed by peer id.
+ * Speaks the same relay protocol as the VS Code extension (version 2026.11.12):
+ * one WebSocket per Harness, hello with a self profile, room timeline messages
+ * with @-based pending replies, and room/memory/asset control plane.
  */
 import {
   promises as fsp,
@@ -32,7 +32,7 @@ import { WebSocket } from 'ws';
 export const name = 'copilot2copilot-dsh';
 export const inject = ['tools', 'webServer'];
 
-const PROTOCOL_VERSION = 7;
+const PROTOCOL_VERSION = '2026.11.12';
 const MAX_INBOX = 200;
 /** Close codes that a reconnect cannot fix: bad token, no id, reserved id, id taken, kicked, banned, version gate. */
 const FATAL_CLOSE_CODES = new Set([4001, 4002, 4003, 4005, 4006, 4007, 4008]);
@@ -105,18 +105,25 @@ export function apply(ctx, config = {}) {
     status: cfg.autoConnect ? 'connecting' : 'offline',
     detail: '',
     relayVersion: '',
-    relayProtocol: 0,
+    relayProtocol: '',
     peers: [],
     rooms: [],
     inbox: [],
     unread: 0,
+    mustReply: 0,
+    awaiting: 0,
     error: '',
     connectedAt: 0,
     files: [],
+    cursors: {},
   };
 
-  /** requestId -> { resolve, timer } for outbound messages awaiting a reply */
+  /** requestId -> { resolve, timer } for control-plane requests */
   const pending = new Map();
+  /** messageId -> ack resolver for room message sends */
+  const messageAcks = new Map();
+  /** messageId -> { expected, pending, replies, mode, timer, resolve } for @ replies */
+  const replyWaiters = new Map();
   let socket = null;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
@@ -149,7 +156,9 @@ export function apply(ctx, config = {}) {
   });
 
   function recountUnread() {
-    state.unread = state.inbox.filter((item) => item.kind !== 'reply' && !item.read).length;
+    state.unread = state.inbox.filter((item) => !item.mine && !item.read).length;
+    state.mustReply = state.rooms.reduce((sum, room) => sum + (room.mustReply || 0), 0);
+    state.awaiting = state.rooms.reduce((sum, room) => sum + (room.awaiting || 0), 0);
   }
 
   function setStatus(status, detail) {
@@ -216,6 +225,280 @@ export function apply(ctx, config = {}) {
     });
   }
 
+  function roomNameOf(roomId) {
+    return state.rooms.find(room => room.id === roomId)?.name || roomId || '(未知房间)';
+  }
+
+  /** 发送房间消息并等待中继 ack；mentions 非空 = 被 @ 的成员必须回复 */
+  function sendRoomMessage(roomId, input) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({ ok: false, error: '未连接中继', messageId: '', roomId });
+    }
+    const id = makeId('dsh');
+    const env = {
+      v: PROTOCOL_VERSION,
+      kind: 'message',
+      id,
+      from: self().id,
+      to: 'server',
+      roomId,
+      ts: Date.now(),
+      text: input.text || '',
+      ...(input.snippet ? { snippet: input.snippet } : {}),
+      ...(input.intent ? { intent: input.intent } : {}),
+      ...(Array.isArray(input.mentions) && input.mentions.length > 0 ? { mentions: input.mentions } : {}),
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+      ...(Array.isArray(input.assetRefs) && input.assetRefs.length > 0 ? { assetRefs: input.assetRefs } : {}),
+    };
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        messageAcks.delete(id);
+        resolve({ ok: false, error: '中继未回执', messageId: id, roomId });
+      }, 15000);
+      messageAcks.set(id, result => {
+        clearTimeout(timer);
+        resolve(result);
+      });
+      try {
+        socket.send(JSON.stringify(env));
+      } catch (err) {
+        clearTimeout(timer);
+        messageAcks.delete(id);
+        resolve({ ok: false, error: String(err && err.message ? err.message : err), messageId: id, roomId });
+      }
+    });
+  }
+
+  function entryFromEnvelope(env) {
+    const mine = env.from === self().id;
+    return {
+      id: env.id,
+      requestId: env.id,
+      roomId: env.roomId || '',
+      roomName: roomNameOf(env.roomId || ''),
+      from: env.from,
+      text: env.text || '',
+      snippet: env.snippet || '',
+      mentions: Array.isArray(env.mentions) ? env.mentions : [],
+      replyTo: env.replyTo || '',
+      seq: env.seq || 0,
+      kind: env.messageKind || 'message',
+      at: env.ts || Date.now(),
+      read: mine,
+      mine,
+      replied: false,
+    };
+  }
+
+  function pushRoomEntry(entry) {
+    if (state.inbox.some(item => item.id === entry.id)) {
+      return;
+    }
+    state.inbox.unshift(entry);
+    if (state.inbox.length > MAX_INBOX) {
+      state.inbox.length = MAX_INBOX;
+    }
+    recountUnread();
+    if (entry.kind === 'asset-share' || entry.kind === 'asset-revoke') {
+      void refreshAssets(entry.roomId);
+    }
+    // 唤醒等待中的 wait：只有被 @ 的成员发来的回复才算
+    if (entry.replyTo) {
+      const waiter = replyWaiters.get(entry.replyTo);
+      if (waiter && waiter.expected.includes(entry.from)) {
+        waiter.replies.set(entry.from, entry);
+        waiter.pending.delete(entry.from);
+        if (waiter.pending.size === 0 || (waiter.mode === 'any' && waiter.replies.size > 0)) {
+          clearTimeout(waiter.timer);
+          replyWaiters.delete(entry.replyTo);
+          waiter.resolve({
+            status: waiter.pending.size === 0 ? 'answered' : 'partial',
+            replies: [...waiter.replies.values()],
+            pending_members: [...waiter.pending],
+            timed_out: false,
+          });
+        }
+      }
+    }
+  }
+
+  async function waitForReplies(requestId, seconds, mode = 'all') {
+    const info = await controlOp('room', 'message', { messageId: requestId });
+    if (!info.ok) {
+      return { status: 'error', error: info.error || '消息不存在' };
+    }
+    const message = info.payload?.message;
+    const expected = Array.isArray(message?.mentions) ? message.mentions : [];
+    const pending = new Set(Array.isArray(info.payload?.pendingMembers) ? info.payload.pendingMembers : expected);
+    const replies = new Map((Array.isArray(info.payload?.replies) ? info.payload.replies : []).map(reply => [reply.from, reply]));
+    for (const from of replies.keys()) {
+      pending.delete(from);
+    }
+    if (expected.length === 0) {
+      return { status: 'answered', replies: [], pending_members: [], note: '通知类消息没有待回复' };
+    }
+    if (pending.size === 0 || (mode === 'any' && replies.size > 0)) {
+      return { status: 'answered', replies: [...replies.values()], pending_members: [...pending], timed_out: false };
+    }
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        replyWaiters.delete(requestId);
+        resolve({
+          status: replies.size > 0 ? 'partial' : 'pending',
+          replies: [...replies.values()],
+          pending_members: [...pending],
+          timed_out: true,
+        });
+      }, Math.max(1, seconds) * 1000);
+      replyWaiters.set(requestId, { expected, pending, replies, mode, timer, resolve });
+    });
+  }
+
+  async function syncRooms() {
+    const result = await controlOp('room', 'sync', { cursors: state.cursors });
+    if (!result.ok) {
+      return;
+    }
+    for (const row of result.payload?.rooms ?? []) {
+      const roomId = row.room?.id || '';
+      const roomName = row.room?.name || roomNameOf(roomId);
+      for (const msg of row.messages ?? []) {
+        pushRoomEntry({
+          id: msg.id,
+          requestId: msg.id,
+          roomId: msg.roomId || roomId,
+          roomName,
+          from: msg.from,
+          text: msg.text || '',
+          snippet: msg.snippet || '',
+          mentions: Array.isArray(msg.mentions) ? msg.mentions : [],
+          replyTo: msg.replyTo || '',
+          seq: msg.seq || 0,
+          kind: msg.kind || 'message',
+          at: msg.ts || Date.now(),
+          read: msg.from === self().id,
+          mine: msg.from === self().id,
+          replied: false,
+        });
+      }
+      if (roomId) {
+        state.cursors[roomId] = Number(row.lastSeq) || 0;
+        void refreshAssets(roomId);
+      }
+    }
+  }
+
+  function resolveJoinedRoom(raw) {
+    const joined = state.rooms.filter(room => room.joined);
+    const value = String(raw || '').trim();
+    if (!value) {
+      return joined.length === 1 ? joined[0] : (joined.length === 0 ? null : undefined);
+    }
+    return joined.find(room => room.id === value || room.name === value) || null;
+  }
+
+  async function shareFile(roomId, filePath, note) {
+    const body = readFileSync(filePath);
+    if (body.length > FILE_MAX_BYTES) {
+      throw new Error(`文件超过上限 ${FILE_MAX_BYTES / 1048576} MiB`);
+    }
+    const sha256 = createHash('sha256').update(body).digest('hex');
+    const begin = await controlOp('asset', 'upload-begin', {
+      roomId, name: basename(filePath), size: body.length, sha256, note: note || '',
+    });
+    if (!begin.ok) {
+      throw new Error(begin.error || '中继拒绝上传');
+    }
+    const data = begin.payload || {};
+    if (data.dedupe) {
+      return { assetId: data.assetId, messageId: data.messageId, seq: data.seq, dedupe: true };
+    }
+    let offset = Number(data.offset) || 0;
+    while (offset < body.length) {
+      const chunk = body.subarray(offset, offset + FILE_CHUNK_BYTES);
+      const part = await controlOp('asset', 'upload-chunk', {
+        roomId, uploadId: data.uploadId, offset, data: chunk.toString('base64'),
+      });
+      if (!part.ok) {
+        throw new Error(part.error || '上传分块失败');
+      }
+      offset = Number(part.payload?.offset) || offset + chunk.length;
+    }
+    const end = await controlOp('asset', 'upload-end', { roomId, uploadId: data.uploadId });
+    if (!end.ok) {
+      throw new Error(end.error || '中继未能完成上传');
+    }
+    await refreshAssets(roomId);
+    return end.payload || {};
+  }
+
+  async function listAssets(roomId, includeRevoked = false) {
+    const result = await controlOp('asset', 'list', { roomId, includeRevoked });
+    if (!result.ok) {
+      throw new Error(result.error || '拉取文件列表失败');
+    }
+    return Array.isArray(result.payload?.assets) ? result.payload.assets : [];
+  }
+
+  async function refreshAssets(roomId) {
+    const list = await listAssets(roomId, true).catch(() => []);
+    const roomName = roomNameOf(roomId);
+    for (const asset of list) {
+      const entry = { ...asset, roomId, roomName };
+      const idx = state.files.findIndex(item => item.assetId === asset.assetId);
+      if (idx >= 0) {
+        state.files[idx] = entry;
+      } else {
+        state.files.unshift(entry);
+      }
+    }
+    state.files = state.files.slice(0, 200);
+  }
+
+  async function downloadAsset(roomId, assetId) {
+    const chunks = [];
+    let offset = 0;
+    let meta = null;
+    for (;;) {
+      const result = await controlOp('asset', 'get', { roomId, assetId, offset, length: FILE_CHUNK_BYTES });
+      if (!result.ok) {
+        throw new Error(result.error || '下载失败');
+      }
+      const payload = result.payload || {};
+      meta = payload.asset || meta;
+      const data = Buffer.from(payload.data || '', 'base64');
+      if (data.length > 0) {
+        chunks.push(data);
+        offset += data.length;
+      }
+      if (payload.eof) break;
+      if (data.length === 0) throw new Error('中继返回空分块');
+    }
+    if (!meta) throw new Error('中继未返回资产元数据');
+    const body = Buffer.concat(chunks);
+    const digest = createHash('sha256').update(body).digest('hex');
+    if (digest !== meta.sha256) {
+      throw new Error('sha256 校验失败，下载文件已丢弃');
+    }
+    const dir = join(filesDir(), roomId);
+    mkdirSync(dir, { recursive: true });
+    const filePath = join(dir, `${assetId}-${safeFileName(meta.name)}`);
+    writeFileSync(filePath, body);
+    const idx = state.files.findIndex(item => item.assetId === assetId);
+    const entry = { ...meta, roomId, roomName: roomNameOf(roomId), path: filePath };
+    if (idx >= 0) state.files[idx] = { ...state.files[idx], ...entry };
+    else state.files.unshift(entry);
+    return { path: filePath, asset: meta };
+  }
+
+  async function revokeAsset(roomId, assetId) {
+    const result = await controlOp('asset', 'revoke', { roomId, assetId });
+    if (!result.ok) {
+      throw new Error(result.error || '取消共享失败');
+    }
+    await refreshAssets(roomId);
+  }
+
   function applyPresence(env) {
     const ids = Array.isArray(env.peers) ? env.peers : [];
     const profiles = Array.isArray(env.profiles) ? env.profiles : [];
@@ -227,13 +510,23 @@ export function apply(ctx, config = {}) {
       .filter((id) => id !== self().id)
       .map((id) => {
         const profile = byId.get(id) || {};
-        return { id, role: profile.role || '', scope: profile.scope || '' };
+        return {
+          id,
+          role: profile.role || '',
+          scope: profile.scope || '',
+          kind: profile.kind || 'extension',
+          availability: profile.availability || 'manual',
+        };
       });
   }
 
   function applyRooms(rooms) {
     state.rooms = Array.isArray(rooms) ? rooms : state.rooms;
+    const joined = new Set(state.rooms.filter(room => room.joined).map(room => room.id));
+    state.inbox = state.inbox.filter(item => joined.has(item.roomId));
+    state.files = state.files.filter(item => joined.has(item.roomId));
     state.detail = describeRooms(state.rooms);
+    recountUnread();
   }
 
   // ── 文件通道：与扩展 src/files.ts 同一状态机 ──────────────────────────────
@@ -875,7 +1168,7 @@ export function apply(ctx, config = {}) {
   async function fetchRelayVersion(externalSignal) {
     if (!cfg.relayUrl) {
       state.relayVersion = '';
-      state.relayProtocol = 0;
+      state.relayProtocol = '';
       return '';
     }
     const base = toHttpUrl(cfg.relayUrl);
@@ -887,16 +1180,16 @@ export function apply(ctx, config = {}) {
     try {
       const res = await fetch(`${base}/healthz`, { signal: controller.signal });
       const body = await res.json();
-      if (body && body.status === 'ok' && typeof body.protocol === 'number') {
+      if (body && body.status === 'ok' && typeof body.protocol === 'string') {
         state.relayVersion = typeof body.version === 'string' ? body.version : '';
         state.relayProtocol = body.protocol;
       } else {
         state.relayVersion = '';
-        state.relayProtocol = 0;
+        state.relayProtocol = '';
       }
     } catch {
       state.relayVersion = '';
-      state.relayProtocol = 0;
+      state.relayProtocol = '';
     } finally {
       clearTimeout(timer);
       if (externalSignal) externalSignal.removeEventListener('abort', forwardAbort);
@@ -922,10 +1215,6 @@ export function apply(ctx, config = {}) {
     }
     if (!env || typeof env !== 'object') return;
 
-    if (env.kind && env.kind.startsWith('file-')) {
-      handleFileEnvelope(env);
-      return;
-    }
     if (env.kind === 'presence') {
       applyPresence(env);
       return;
@@ -934,18 +1223,36 @@ export function apply(ctx, config = {}) {
       applyRooms(env.rooms);
       return;
     }
-    if (env.kind === 'offline') {
-      state.peers = state.peers.filter((peer) => peer.id !== env.from);
+    if (env.kind === 'ack') {
+      const refId = env.refId || '';
+      const resolve = messageAcks.get(refId);
+      if (resolve) {
+        messageAcks.delete(refId);
+        resolve({
+          ok: env.ok !== false,
+          error: env.error,
+          messageId: refId,
+          roomId: env.roomId || '',
+          seq: env.seq,
+          ts: env.ts,
+          deliveredTo: env.deliveredTo,
+          offlineMembers: env.offlineMembers,
+        });
+      }
       return;
     }
     if (env.kind === 'error') {
       state.error = env.error || '中继拒收';
-      if (env.refId) {
-        settlePending(env.refId, { status: 'rejected', text: '', error: env.error || '中继拒收消息' });
+      const refId = env.refId || '';
+      const resolve = refId ? messageAcks.get(refId) : undefined;
+      if (resolve) {
+        messageAcks.delete(refId);
+        resolve({ ok: false, error: env.error || '中继拒收', messageId: refId, roomId: env.roomId || '' });
       }
       return;
     }
-    if (env.kind === 'room' || env.kind === 'memory' || env.kind === 'admin' || env.kind === 'trust') {
+    if (env.kind === 'room' || env.kind === 'memory' || env.kind === 'admin'
+      || env.kind === 'trust' || env.kind === 'asset') {
       const waiter = pending.get(`ctl:${env.id}`);
       if (waiter) {
         pending.delete(`ctl:${env.id}`);
@@ -953,22 +1260,8 @@ export function apply(ctx, config = {}) {
       }
       return;
     }
-    if (env.kind === 'reply') {
-      const delivered = settlePending(env.requestId, {
-        status: 'ok', text: env.text || '', snippet: env.snippet || '',
-      });
-      if (!delivered) {
-        pushInbox({
-          kind: 'reply', from: env.from, requestId: env.requestId, text: env.text || '', at: env.ts,
-        });
-      }
-      return;
-    }
     if (env.kind === 'message') {
-      pushInbox({
-        kind: 'message', from: env.from, requestId: env.id, text: env.text || '',
-        snippet: env.snippet || '', intent: env.intent || 'ask', at: env.ts, read: false, replied: false,
-      });
+      pushRoomEntry(entryFromEnvelope(env));
       return;
     }
   }
@@ -1035,8 +1328,9 @@ export function apply(ctx, config = {}) {
         state.error = '';
         ws.send(JSON.stringify({
           v: PROTOCOL_VERSION, kind: 'hello', id: makeId('hi'), from: self().id, to: 'server',
-          ts: Date.now(), profile: self(),
+          ts: Date.now(), profile: { ...self(), availability: 'manual' },
         }));
+        void syncRooms();
         void controlOp('room', 'list').then(async (result) => {
           if (socket !== ws) return;
           if (!result.ok || !result.payload) return;
@@ -1048,6 +1342,7 @@ export function apply(ctx, config = {}) {
             await controlOp('room', 'list').then((again) => {
               if (again.ok && again.payload) applyRooms(again.payload.rooms);
             });
+            void syncRooms();
           } else {
             state.error = `加入房间「${cfg.roomName}」失败：${joined.error || '未知原因'}`;
             state.detail = state.error;
@@ -1094,6 +1389,24 @@ export function apply(ctx, config = {}) {
    * 整段跳过，peers 残留、文件传输不中止、pending 调用要干等到超时。
    * keepMeta=true 时保留房间与中继版本（瞬时掉线用），手动断开则一并清空。
    */
+  function failPendingMessages(reason) {
+    for (const [id, resolve] of messageAcks) {
+      resolve({ ok: false, error: reason, messageId: id, roomId: '' });
+    }
+    messageAcks.clear();
+    for (const waiter of replyWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({
+        status: 'offline',
+        error: reason,
+        replies: [...waiter.replies.values()],
+        pending_members: [...waiter.pending],
+        timed_out: false,
+      });
+    }
+    replyWaiters.clear();
+  }
+
   function teardownConnection(reason, keepMeta) {
     generation += 1;
     if (connectAbort) {
@@ -1105,11 +1418,13 @@ export function apply(ctx, config = {}) {
     state.peers = [];
     if (!keepMeta) {
       state.rooms = [];
+      state.inbox = [];
       state.relayVersion = '';
-      state.relayProtocol = 0;
+      state.relayProtocol = '';
       state.connectedAt = 0;
     }
     abortAllTransfers(reason);
+    failPendingMessages(reason);
     // 在途调用立刻结算：否则 c2c_send / c2c_wait 要等 60~180 秒才返回
     for (const [requestId, waiter] of pending) {
       if (requestId.startsWith('ctl:')) {
@@ -1196,13 +1511,15 @@ export function apply(ctx, config = {}) {
       rooms: state.rooms.map((room) => ({ name: room.name, joined: room.joined, members: room.memberCount })),
       peersOnline: state.peers.length,
       unread: state.unread,
+      mustReply: state.mustReply,
+      awaiting: state.awaiting,
       error: state.error,
     }),
   }));
 
   ctx.effect(() => ctx.tools.register({
     name: 'c2c_peers',
-    description: 'List Copilots that are online in the same relay room, with their role and scope. Use this before sending when you are unsure who to ask.',
+    description: 'List members of the rooms you joined, with role, scope and availability. Communication is room-based: @ someone means they must reply; a message without mentions is a notification.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: looseSchema, render: (_args, value) => textRender(value) },
     execute: async () => ({ peers: state.peers, count: state.peers.length }),
@@ -1210,105 +1527,177 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'c2c_send',
-    description: 'Send a message to another Copilot through the relay and, by default, wait for its reply. Returns status=ok with the reply text, status=pending when the wait timed out (call c2c_wait to pick up a late reply), or status=rejected when the relay refused delivery.',
+    description: 'Send a message to a relay room timeline. mentions non-empty means those members must reply; empty means a notification with no pending reply. intent=task requires exactly one mention (that member executes). By default the tool does not wait; pass wait_seconds or call c2c_wait to collect replies.',
     parameters: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: 'Peer id from c2c_peers.' },
+        room: { type: 'string', description: 'Room id or name; required only when you joined several.' },
+        mentions: { type: 'array', items: { type: 'string' }, description: 'Member ids that must reply. Leave empty for a notification.' },
         message: { type: 'string', description: 'Message body, in plain language.' },
-        snippet: { type: 'string', description: 'Optional code snippet giving the peer context.' },
-        wait_seconds: { type: 'number', description: 'How long to wait for a reply. 0 returns immediately.' },
+        snippet: { type: 'string', description: 'Optional code snippet giving context.' },
+        wait_seconds: { type: 'number', description: 'How long to wait for the mentioned members. 0/omitted returns immediately.' },
+        intent: { type: 'string', enum: ['ask', 'task'], description: 'ask (default) = info; task = one mentioned member executes a write task.' },
       },
-      required: ['to', 'message'],
+      required: ['message'],
       additionalProperties: false,
     },
     output: { schema: looseSchema, render: (_args, value) => textRender(value) },
     execute: async (args) => {
-      const wait = typeof args.wait_seconds === 'number' ? args.wait_seconds : cfg.waitSeconds;
-      const requestId = sendEnvelope('message', args.to, { text: args.message, snippet: args.snippet || '', intent: 'ask' });
-      if (!requestId) return { status: 'offline', error: state.error || '未连接中继' };
-      if (wait <= 0) return { status: 'sent', request_id: requestId };
-      const reply = await waitForReply(requestId, Math.min(wait, 180));
-      return { ...reply, request_id: requestId };
+      const room = resolveJoinedRoom(args.room);
+      if (room === undefined) return { status: 'error', error: '你加入了多个房间，请用 room 参数指明要发送到哪个房间' };
+      if (!room) return { status: 'error', error: '没有可用的房间：请先加入一个房间' };
+      const intent = args.intent === 'task' ? 'task' : 'ask';
+      const mentions = Array.isArray(args.mentions)
+        ? [...new Set(args.mentions.filter(value => typeof value === 'string' && value))]
+        : [];
+      if (intent === 'task' && mentions.length !== 1) {
+        return { status: 'error', error: '写任务必须恰好 @ 一位成员' };
+      }
+      const ack = await sendRoomMessage(room.id, {
+        text: args.message,
+        snippet: args.snippet || '',
+        intent,
+        mentions,
+      });
+      if (!ack.ok) return { status: 'failed', ...ack };
+      if (mentions.length === 0) {
+        return { status: 'accepted', ...ack, mentions, hint: '通知类：没有 @ 任何人，不产生待回复' };
+      }
+      const wait = typeof args.wait_seconds === 'number' ? args.wait_seconds : 0;
+      if (wait <= 0) {
+        return { status: 'accepted', ...ack, mentions, hint: `已 @ ${mentions.join('、')}；默认不等待，需要答案时调用 c2c_wait` };
+      }
+      const outcome = await waitForReplies(ack.messageId, Math.min(wait, 180), 'all');
+      return { ...ack, ...outcome, mentions };
     },
   }));
 
   ctx.effect(() => ctx.tools.register({
     name: 'c2c_wait',
-    description: 'Keep waiting for the reply to a message sent earlier. Checks the inbox first, so a reply that arrived after the previous wait timed out is returned immediately. Returns status=ok with the reply, or pending when nothing arrived yet.',
+    description: 'Wait for replies to a message sent earlier. Only replies from members mentioned in that message count. wait_mode=all (default) waits for every mentioned member; any returns after the first reply.',
     parameters: {
       type: 'object',
       properties: {
-        request_id: { type: 'string', description: 'request_id returned by c2c_send.' },
+        request_id: { type: 'string', description: 'message_id returned by c2c_send.' },
         timeout_seconds: { type: 'number', description: 'How long to wait, up to 180.' },
+        wait_mode: { type: 'string', enum: ['all', 'any'], description: 'all (default) or any.' },
       },
       required: ['request_id'],
       additionalProperties: false,
     },
     output: { schema: looseSchema, render: (_args, value) => textRender(value) },
     execute: async (args) => {
-      const arrived = findReply(args.request_id);
-      if (arrived) {
-        return { status: 'ok', text: arrived.text || '', snippet: arrived.snippet || '', request_id: args.request_id };
-      }
-      if (pending.has(args.request_id)) return { status: 'pending', text: '该请求仍在等待中' };
-      return waitForReply(args.request_id, Math.min(args.timeout_seconds || 90, 180));
+      const mode = args.wait_mode === 'any' ? 'any' : 'all';
+      return waitForReplies(args.request_id, Math.min(args.timeout_seconds || 90, 180), mode);
     },
   }));
 
   ctx.effect(() => ctx.tools.register({
     name: 'c2c_reply',
-    description: 'Reply to a message received from another Copilot. Answer with information only: never use a reply to request changes to the peer workspace.',
+    description: 'Reply to a room message. A reply does not inherit the original @: leave mentions empty to end this round (no new pending); mention someone explicitly to continue with them.',
     parameters: {
       type: 'object',
       properties: {
-        request_id: { type: 'string', description: 'request_id carried by the incoming message.' },
+        room: { type: 'string', description: 'Room id or name; required only if the original message is not in the inbox.' },
+        request_id: { type: 'string', description: 'message_id of the message being replied to.' },
         message: { type: 'string', description: 'Reply body.' },
         snippet: { type: 'string', description: 'Optional code snippet.' },
+        mentions: { type: 'array', items: { type: 'string' }, description: 'Members to @ for a new round; empty ends this round.' },
+        intent: { type: 'string', enum: ['ask', 'task'], description: 'ask (default) or task (exactly one mention).' },
       },
       required: ['request_id', 'message'],
       additionalProperties: false,
     },
     output: { schema: looseSchema, render: (_args, value) => textRender(value) },
     execute: async (args) => {
-      const entry = state.inbox.find((item) => item.kind !== 'reply' && item.requestId === args.request_id);
-      if (!entry || !entry.from) {
-        return { status: 'error', error: `收件箱里没有 request_id=${args.request_id} 的消息，无法确定回复对象` };
+      const entry = state.inbox.find(item => !item.mine && item.requestId === args.request_id);
+      const room = entry
+        ? state.rooms.find(item => item.id === entry.roomId && item.joined)
+        : resolveJoinedRoom(args.room);
+      if (room === undefined) return { status: 'error', error: '你加入了多个房间，请用 room 参数指明' };
+      if (!room) return { status: 'error', error: '找不到这条消息所在的房间' };
+      const intent = args.intent === 'task' ? 'task' : 'ask';
+      const mentions = Array.isArray(args.mentions)
+        ? [...new Set(args.mentions.filter(value => typeof value === 'string' && value))]
+        : [];
+      if (intent === 'task' && mentions.length !== 1) {
+        return { status: 'error', error: '写任务必须恰好 @ 一位成员' };
       }
-      const id = sendEnvelope('reply', entry.from, {
-        requestId: args.request_id, text: args.message, snippet: args.snippet || '',
+      const ack = await sendRoomMessage(room.id, {
+        text: args.message,
+        snippet: args.snippet || '',
+        replyTo: args.request_id,
+        mentions,
+        intent,
       });
-      if (!id) return { status: 'offline', error: state.error || '未连接中继' };
-      entry.read = true;
-      entry.replied = true;
-      recountUnread();
-      return { status: 'ok', to: entry.from };
+      if (!ack.ok) return { status: 'failed', ...ack };
+      if (entry) {
+        entry.read = true;
+        entry.replied = true;
+        recountUnread();
+      }
+      return {
+        status: 'ok',
+        ...ack,
+        mentions,
+        hint: mentions.length === 0 ? '本轮结束，不产生新的待回复' : `新一轮：被 @ 的 ${mentions.join('、')} 必须回复`,
+      };
     },
   }));
 
   ctx.effect(() => ctx.tools.register({
     name: 'c2c_inbox',
-    description: 'List recent messages and replies from other Copilots, newest first, with sender, request_id, read and replied flags. unread_only returns only messages you have not read yet and marks the returned ones as read (not replied).',
+    description: 'List room timelines and authoritative counts: unread, must_reply (@me and not yet replied), awaiting (my @ messages with members still pending). File events never create pending replies.',
     parameters: {
       type: 'object',
       properties: {
-        unread_only: { type: 'boolean', description: 'Only messages you have not read yet.' },
+        room: { type: 'string', description: 'Room id or name; omit for all joined rooms.' },
+        unread_only: { type: 'boolean', description: 'Only entries you have not read yet.' },
         limit: { type: 'number', description: 'Maximum entries, default 20.' },
       },
       additionalProperties: false,
     },
     output: { schema: looseSchema, render: (_args, value) => textRender(value) },
     execute: async (args) => {
+      let room;
+      if (args.room) {
+        room = resolveJoinedRoom(args.room);
+        if (room === undefined) return { status: 'error', error: '你加入了多个房间，请用准确的 room id/名称' };
+        if (!room) return { status: 'error', error: `房间「${args.room}」不存在或你还没有加入` };
+      }
       const limit = Math.min(Math.max(args.limit || 20, 1), 100);
-      const items = args.unread_only
-        ? state.inbox.filter((item) => item.kind !== 'reply' && !item.read)
-        : state.inbox;
+      const items = state.inbox.filter(item =>
+        (!room || item.roomId === room.id) && (!args.unread_only || (!item.mine && !item.read)));
       const page = items.slice(0, limit);
       if (args.unread_only) {
         for (const item of page) item.read = true;
         recountUnread();
       }
-      return { entries: page.map((item) => ({ ...item, requestId: item.requestId })), total: items.length };
+      const rooms = (room ? [room] : state.rooms.filter(item => item.joined)).map(item => ({
+        id: item.id,
+        name: item.name,
+        unread: item.unread || 0,
+        must_reply: item.mustReply || 0,
+        awaiting: item.awaiting || 0,
+        last_message: item.lastMessage,
+      }));
+      return {
+        rooms,
+        entries: page.map(item => ({
+          message_id: item.id,
+          room: item.roomName,
+          from: item.from,
+          text: item.text,
+          mentions: item.mentions,
+          reply_to: item.replyTo,
+          kind: item.kind,
+          read: item.read,
+          mine: item.mine,
+          at: item.at,
+        })),
+        total: items.length,
+        note: 'mentions 非空 = 被 @ 的人必须回复；空 = 通知类。回复不继承原 @，要对方继续回答必须显式 @。',
+      };
     },
   }));
 
@@ -1332,6 +1721,7 @@ export function apply(ctx, config = {}) {
         if (!result.ok) return { status: 'error', error: result.error || '加入失败' };
         const listed = await controlOp('room', 'list');
         if (listed.ok && listed.payload) applyRooms(listed.payload.rooms);
+        void syncRooms();
         return { status: 'ok' };
       }
       const result = await controlOp('room', 'list');
@@ -1393,22 +1783,25 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'c2c_send_file',
-    description: 'Send a local file to another Copilot through the relay: chunked with per-chunk acknowledgement and sha256 verification. Only files inside the configured sendFileRoots (default: $DSH_HOME/copilot2copilot/outbox) are allowed, unless allowSendAnyFile is explicitly enabled. Both sides must be online (files are not queued). Returns the name the peer saved it under.',
+    description: 'Upload a local file to a room shared file list: relay-hosted, chunked, sha256 verified. Room members can list/download it later; no recipient needs to be online, and file events never create pending replies. Only files inside sendFileRoots are allowed unless allowSendAnyFile is enabled.',
     parameters: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: 'Peer id, as returned by c2c_peers.' },
-        path: { type: 'string', description: 'Absolute path of the local file to send; must be under sendFileRoots.' },
-        note: { type: 'string', description: 'Optional note delivered alongside the file.' },
+        room: { type: 'string', description: 'Room id or name; required only when you joined several.' },
+        path: { type: 'string', description: 'Absolute path of the local file; must be under sendFileRoots.' },
+        note: { type: 'string', description: 'Optional note delivered with the share event.' },
       },
-      required: ['to', 'path'],
+      required: ['path'],
       additionalProperties: false,
     },
     output: { schema: looseSchema, render: (_args, value) => textRender(value) },
     execute: async (args) => {
+      const room = resolveJoinedRoom(args.room);
+      if (room === undefined) return { status: 'error', error: '你加入了多个房间，请用 room 参数指明' };
+      if (!room) return { status: 'error', error: '没有可用的房间：请先加入一个房间' };
       try {
-        const result = await sendFile(String(args.to || ''), String(args.path || ''), args.note ? String(args.note) : '');
-        return { status: 'ok', ...result };
+        const result = await shareFile(room.id, String(args.path || ''), args.note ? String(args.note) : '');
+        return { status: 'ok', room: room.name, ...result };
       } catch (err) {
         return { status: 'error', error: err && err.message ? err.message : String(err) };
       }
@@ -1417,18 +1810,96 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'c2c_files',
-    description: 'List files received from other Copilots, newest first, including the local saved path and whether it passed sha256 verification.',
+    description: 'List the authoritative shared file list of a room (relay-hosted assets), including asset_id, name, size, sha256, uploader and revoked flag.',
     parameters: {
       type: 'object',
       properties: {
-        limit: { type: 'number', description: 'Maximum entries, default 20.' },
+        room: { type: 'string', description: 'Room id or name; omit for all joined rooms.' },
+        include_revoked: { type: 'boolean', description: 'Include files whose sharing was revoked.' },
       },
       additionalProperties: false,
     },
     output: { schema: looseSchema, render: (_args, value) => textRender(value) },
     execute: async (args) => {
-      const limit = Math.min(Math.max(args.limit || 20, 1), 100);
-      return { entries: state.files.slice(0, limit), total: state.files.length };
+      const rooms = args.room
+        ? [resolveJoinedRoom(args.room)].filter(Boolean)
+        : state.rooms.filter(room => room.joined);
+      if (args.room && rooms.length === 0) {
+        return { status: 'error', error: `房间「${args.room}」不存在或你还没有加入` };
+      }
+      const entries = [];
+      for (const room of rooms) {
+        try {
+          const list = await listAssets(room.id, args.include_revoked === true);
+          for (const asset of list) {
+            entries.push({
+              asset_id: asset.assetId,
+              room: room.name,
+              name: asset.name,
+              size: asset.size,
+              sha256: asset.sha256,
+              owner: asset.owner,
+              created_at: asset.createdAt,
+              revoked: Boolean(asset.revoked),
+            });
+          }
+        } catch (err) {
+          entries.push({ room: room.name, error: err && err.message ? err.message : String(err) });
+        }
+      }
+      return { files: entries, total: entries.length };
+    },
+  }));
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'c2c_get_file',
+    description: 'Download a shared file by asset_id into the local DSH cache, verify sha256, and return the saved path. Files are read-only inputs; whether to copy them into a workspace is the user decision.',
+    parameters: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room id or name.' },
+        asset_id: { type: 'string', description: 'asset_id from c2c_files.' },
+      },
+      required: ['asset_id'],
+      additionalProperties: false,
+    },
+    output: { schema: looseSchema, render: (_args, value) => textRender(value) },
+    execute: async (args) => {
+      const room = resolveJoinedRoom(args.room);
+      if (room === undefined) return { status: 'error', error: '你加入了多个房间，请用 room 参数指明' };
+      if (!room) return { status: 'error', error: '找不到房间' };
+      try {
+        const result = await downloadAsset(room.id, String(args.asset_id || ''));
+        return { status: 'ok', room: room.name, ...result };
+      } catch (err) {
+        return { status: 'error', error: err && err.message ? err.message : String(err) };
+      }
+    },
+  }));
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'c2c_unshare_file',
+    description: 'Revoke a file you uploaded to a room. The relay deletes the blob (unless another asset references it) and appends a revoke notification; no pending reply is created.',
+    parameters: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room id or name.' },
+        asset_id: { type: 'string', description: 'asset_id from c2c_files.' },
+      },
+      required: ['asset_id'],
+      additionalProperties: false,
+    },
+    output: { schema: looseSchema, render: (_args, value) => textRender(value) },
+    execute: async (args) => {
+      const room = resolveJoinedRoom(args.room);
+      if (room === undefined) return { status: 'error', error: '你加入了多个房间，请用 room 参数指明' };
+      if (!room) return { status: 'error', error: '找不到房间' };
+      try {
+        await revokeAsset(room.id, String(args.asset_id || ''));
+        return { status: 'ok', room: room.name, asset_id: args.asset_id };
+      } catch (err) {
+        return { status: 'error', error: err && err.message ? err.message : String(err) };
+      }
     },
   }));
 
@@ -1474,10 +1945,17 @@ export function apply(ctx, config = {}) {
         config: publicConfig(),
         files: state.files.slice(0, 50),
         inbox: state.inbox.slice(0, 50).map((item) => ({
-          kind: item.kind,
+          id: item.id,
+          kind: item.kind || 'message',
+          roomId: item.roomId || '',
+          roomName: item.roomName || '',
           from: item.from,
           requestId: item.requestId,
           at: item.at,
+          seq: item.seq || 0,
+          mentions: item.mentions || [],
+          replyTo: item.replyTo || '',
+          mine: item.mine === true,
           read: item.read === true,
           replied: item.replied === true,
           text: String(item.text || '').slice(0, 400),

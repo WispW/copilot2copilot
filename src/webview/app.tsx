@@ -14,11 +14,11 @@ export type TabId = 'conn' | 'peers' | 'rooms' | 'memory' | 'admin' | 'inbox' | 
 
 const TABS: { id: TabId; label: string }[] = [
   { id: 'conn', label: '连接' },
-  { id: 'peers', label: 'Copilot 列表' },
+  { id: 'peers', label: '成员' },
   { id: 'rooms', label: '房间' },
   { id: 'memory', label: '记忆' },
   { id: 'admin', label: '管理' },
-  { id: 'inbox', label: '收件箱' },
+  { id: 'inbox', label: '会话' },
   { id: 'behavior', label: '行为' },
   { id: 'help', label: '帮助' },
 ];
@@ -75,7 +75,9 @@ export function App() {
   const status = state.status;
   const connecting = status.state === 'connecting';
   const online = status.state === 'online';
-  const unread = state.messages.filter(m => m.direction === 'in' && !m.done).length;
+  const joinedRooms = state.rooms.filter(room => room.joined);
+  const mustReply = joinedRooms.reduce((sum, room) => sum + (room.mustReply ?? 0), 0);
+  const unread = joinedRooms.reduce((sum, room) => sum + (room.unread ?? 0), 0);
   const execGrantCount = state.config.colleagues.filter(c => c.allowExec === true).length;
 
   const save = (): void => {
@@ -94,8 +96,9 @@ export function App() {
           <span class={`dot ${status.state}`}></span>
           <b>{STATE_LABEL[status.state] ?? status.state}</b>
           <span class="hint">{status.detail}</span>
-          {unread > 0 && <span class="badge danger">{unread} 条未回复</span>}
-          <label class="switch" title="开启后，收到同事消息自动交给本机 Copilot 处理；关闭（默认）只进收件箱，由你手动处理">
+          {unread > 0 && <span class="badge danger">未读 {unread}</span>}
+          {mustReply > 0 && <span class="badge warn">@我 {mustReply} 条待回复</span>}
+          <label class="switch" title="开启后，被 @ 或对我的回复自动交给本机 Copilot 处理；关闭（默认）只进房间时间线，由你手动处理">
             <input
               type="checkbox"
               checked={state.config.behavior.unattended === true}

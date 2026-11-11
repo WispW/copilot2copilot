@@ -36,7 +36,7 @@ const relay = createServer((req, res) => {
   if (req.url.startsWith('/healthz')) {
     const answer = () => {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', version: '2026.10.30', protocol: 7 }));
+      res.end(JSON.stringify({ status: 'ok', version: '2026.11.12', protocol: '2026.11.12' }));
     };
     if (healthzDelay > 0) setTimeout(answer, healthzDelay);
     else answer();
@@ -50,11 +50,42 @@ relay.on('upgrade', (req, socket, head) => {
   upgradeCount += 1;
   wss.handleUpgrade(req, socket, head, (ws) => {
     wss.emit('connection', ws, req);
-    // 上报一个在线同事，用来验证断开后 peers 会被清空
+    // 上报一个在线同事与一个已加入的房间，用来验证断开后 peers/rooms 会被清空
     ws.send(JSON.stringify({
       v: 6, kind: 'presence', id: 'p-1', from: 'server', to: '*', ts: Date.now(),
       peers: ['peer-x'], profiles: [{ id: 'peer-x', role: 'r', scope: 's' }],
     }));
+    ws.send(JSON.stringify({
+      v: 6, kind: 'room-event', id: 'rooms-1', from: 'server', to: '*', ts: Date.now(),
+      categories: [],
+      rooms: [{
+        id: 'r1', name: '测试房', categoryId: '', createdBy: 'lifecycle-test', hasPassword: false,
+        memberCount: 2, memoryCount: 0, joined: true, members: ['lifecycle-test', 'peer-x'],
+        onlineMembers: ['lifecycle-test', 'peer-x'], unread: 0, mustReply: 0, awaiting: 0, messageCount: 0, assetCount: 0,
+      }],
+    }));
+    ws.on('message', (raw) => {
+      let env;
+      try { env = JSON.parse(String(raw)); } catch { return; }
+      if (env.kind === 'message') {
+        ws.send(JSON.stringify({
+          v: '2026.11.12', kind: 'ack', id: `ack-${env.id}`, from: 'server', to: 'lifecycle-test', ts: Date.now(),
+          refId: env.id, ok: true, roomId: env.roomId, seq: 1, deliveredTo: ['peer-x'], offlineMembers: [],
+        }));
+      }
+      if (env.kind === 'room' && env.op === 'message') {
+        ws.send(JSON.stringify({
+          v: '2026.11.12', kind: 'room', id: env.id, from: 'server', to: 'lifecycle-test', ts: Date.now(),
+          op: 'message', ok: true,
+          payload: {
+            roomId: 'r1',
+            message: { id: env.payload.messageId, roomId: 'r1', seq: 1, ts: Date.now(), from: 'lifecycle-test', text: 'ping', mentions: ['peer-x'] },
+            pendingMembers: ['peer-x'],
+            replies: [],
+          },
+        }));
+      }
+    });
   });
 });
 await new Promise((resolve) => relay.listen(0, '127.0.0.1', resolve));
@@ -137,7 +168,9 @@ try {
   assert.equal(online.peers.length, 1, '连接后应看到在线同事');
 
   // 等待中的发送在断开时必须立刻结算，而不是干等到 wait_seconds 超时
-  const sendPromise = tools.get('c2c_send').execute({ to: 'peer-x', message: 'ping', wait_seconds: 120 });
+  const sendPromise = tools.get('c2c_send').execute({
+    room: '测试房', mentions: ['peer-x'], message: 'ping', wait_seconds: 120,
+  });
   await sleep(120);
   const before = Date.now();
   await post('/disconnect');

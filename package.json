@@ -2,7 +2,7 @@
   "name": "copilot2copilot",
   "displayName": "Copilot2Copilot",
   "description": "在 Copilot 中注册“向同事沟通”工具，让双方的 Copilot 通过中继直接沟通",
-  "version": "2026.10.30",
+  "version": "2026.11.12",
   "publisher": "WispW",
   "private": true,
   "license": "MIT",
@@ -48,18 +48,22 @@
     "languageModelTools": [
       {
         "name": "talk2copilot_list_colleagues",
-        "displayName": "查看 Copilot 列表",
-        "modelDescription": "列出当前**在线**的 Copilot（已配置的对端），返回每个 Copilot 的 id、角色与负责内容。当你不确定某个问题应该问谁时，先调用此工具查看列表，再调用 talk2copilot_send_message 发送。默认只列在线条目——离线的、已停用的、以及指向本机自己的条目都不会出现；确需查看全部已配置条目时传 include_offline=true。",
-        "userDescription": "列出在线的 Copilot 列表",
+        "displayName": "查看房间成员",
+        "modelDescription": "列出你已加入房间的成员（id、角色、负责内容、在线状态、可用性）。沟通以房间为单位，没有私聊；@ 谁，谁就必须回复。不确定该问谁时先调用本工具。可传 room 只看某个房间；离线条目默认不列出，传 include_offline=true 可查看。",
+        "userDescription": "列出房间成员",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "c2c_list_colleagues",
         "icon": "$(organization)",
         "inputSchema": {
           "type": "object",
           "properties": {
+            "room": {
+              "type": "string",
+              "description": "可选：房间 id 或名称。只加入一个房间时可省略。"
+            },
             "include_offline": {
               "type": "boolean",
-              "description": "为 true 时连离线条目一起返回（已停用与指向本机自己的条目仍不会出现）。缺省只返回在线的 Copilot。"
+              "description": "为 true 时连离线成员一起返回。缺省只返回在线成员。"
             }
           },
           "required": []
@@ -67,26 +71,31 @@
       },
       {
         "name": "talk2copilot_send_message",
-        "displayName": "向同事发消息",
-        "modelDescription": "向一位同事发送消息，并默认等待对方回复后再返回结果（同步问答）。intent=ask（默认）用于询问只有对方掌握的代码细节或环境情况（对方负责模块的实现、接口约定、设计意图、运行与资源状态等），可附带一段相关代码片段作为上下文；此时对方只会提供信息，不会修改其代码或环境。intent=task 用于请对方**执行写操作**（修改代码等）：只有对方用户在其「Copilot 列表」卡片上给本机开了「可执行」授权才会执行，未授权时对方会回复「本机未开启执行授权」，此时把情况交给本机用户，不要反复重发；task 也要一次说清要改什么、验收标准是什么。返回 status=ok 时结果中含对方回复；若返回 pending（等待超时），应先调用 talk2copilot_list_colleagues 确认对方是否仍在线：在线则暂停当前任务的其他步骤，立即连续调用 talk2copilot_wait_reply（每次最长 180 秒）直到拿到回复，不要在等待期间推进其他工作（那样回复到达时可能已没有等待者，只能作为排队消息注入对话）；已离线则停止空等，把情况汇报给本机用户。也不要就此断言对方未答复。显式传 wait_seconds=0 才会不等待。沟通纪律：把要问的一次问全，信息已足够即停止，不做无意义的确认往返。不确定发给谁时先调用 talk2copilot_list_colleagues。",
-        "userDescription": "向同事发送消息并（可选）等待回复",
+        "displayName": "向房间发消息",
+        "modelDescription": "把消息发到你已加入的房间时间线。mentions 非空 = 被 @ 的成员必须回复；mentions 为空 = 通知类，不产生待回复。intent=task 时必须恰好 @ 一位成员，只有该成员会执行写操作（需对方已授权）。默认不等待；需要答案时传 wait_seconds，或之后调用 talk2copilot_wait_reply。消息对房间所有成员可见；文件共享请用 talk2copilot_send_file，不要把大段文件内容贴进正文。",
+        "userDescription": "向房间发送消息（@ 决定谁必须回复）",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "c2c_send_message",
         "icon": "$(send)",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "to": {
+            "room": {
               "type": "string",
-              "description": "目标同事的 id（来自 talk2copilot_list_colleagues）。仅配置了一位沟通方时可省略。"
+              "description": "可选：房间 id 或名称。只加入一个房间时可省略；加入多个房间时必须指明。"
+            },
+            "mentions": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "被 @ 的成员 id：这些人必须回复。留空表示通知类，不产生待回复。"
             },
             "message": {
               "type": "string",
-              "description": "消息正文：用自然语言写清要问什么或要告知什么，是发给同事（其 Copilot 会阅读）的内容。"
+              "description": "消息正文：写清要问什么或要告知什么。"
             },
             "snippet": {
               "type": "string",
-              "description": "可选：相关的代码片段原文，为对方理解问题提供上下文。"
+              "description": "可选：相关的代码片段原文。"
             },
             "snippet_language": {
               "type": "string",
@@ -94,7 +103,7 @@
             },
             "wait_seconds": {
               "type": "number",
-              "description": "可选：等待对方回复的秒数。缺省时使用配置中的「等待回复默认超时」（默认 90 秒）；显式传 0 表示不等待、立即返回 request_id。"
+              "description": "可选：等待被 @ 成员回复的秒数。缺省 0 = 不等待；需要同步答案时再传值。"
             },
             "intent": {
               "type": "string",
@@ -102,7 +111,7 @@
                 "ask",
                 "task"
               ],
-              "description": "可选：消息意图。ask（默认）= 只问信息，对方不会修改其代码或环境；task = 请对方执行写操作，只有对方用户授权后才会执行，未授权时对方会回复无法执行。"
+              "description": "可选：ask（默认）= 只问信息；task = 请被 @ 的那一位执行写操作，必须恰好 @ 一人，且对方需已开启「可执行」。"
             }
           },
           "required": [
@@ -112,8 +121,8 @@
       },
       {
         "name": "talk2copilot_wait_reply",
-        "displayName": "等待同事回复",
-        "modelDescription": "等待某条已发送消息（request_id）的回复。适用于之前发送时未拿到回复（状态为 pending）的情况。返回状态 ok（含回复正文）、pending（超时，可再次调用或放弃）或 blocked（对方已被停用，不会再回复）。返回 pending 时应先用 talk2copilot_list_colleagues 确认对方是否仍在线：在线则立即再次调用本工具继续等待（每次最长 180 秒），等待期间保持当前任务不推进；已离线则停止空等，把情况汇报给本机用户（对方上线后可再继续等待）。状态为 blocked 时不要再等待或重发，请直接结束并把结论汇报给用户。",
+        "displayName": "等待房间回复",
+        "modelDescription": "等待某条消息的有效回复。只有被 @ 的成员发来的、replyTo 指向该消息的回复才算数。wait_mode=all（默认）等全部被 @ 成员；any 任一回复即返回。返回 replies、pending_members 与 timed_out；信息已足够时不要再发送确认消息。",
         "userDescription": "等待指定消息的回复",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "c2c_wait_reply",
@@ -123,11 +132,16 @@
           "properties": {
             "request_id": {
               "type": "string",
-              "description": "发送消息时返回的 request_id。"
+              "description": "发送消息时返回的 message_id（也是 request_id）。"
             },
             "timeout_seconds": {
               "type": "number",
               "description": "本次等待的秒数，缺省使用配置中的默认值。"
+            },
+            "wait_mode": {
+              "type": "string",
+              "enum": ["all", "any"],
+              "description": "all（默认）= 等全部被 @ 成员回复；any = 任一回复即返回。"
             }
           },
           "required": [
@@ -137,18 +151,22 @@
       },
       {
         "name": "talk2copilot_reply_message",
-        "displayName": "回复同事消息",
-        "modelDescription": "回复一位同事发来的消息。当你收到包含 request_id 的同事消息（通常以注入形式出现在对话中），请理解问题并调用此工具回复。回复只能提供信息（答案、说明、代码事实引用，或只读查询得到的结果）；不得借回复要求或促使对方修改其代码、文件、配置，或执行有副作用的操作。",
-        "userDescription": "回复收到的同事消息",
+        "displayName": "回复房间消息",
+        "modelDescription": "回复房间时间线中的一条消息。回复不继承原消息的 @：mentions 为空表示本轮结束，不产生新的待回复；要对方继续回答，必须在本次回复里显式 @ 对方（mentions）。intent=task 时必须恰好 @ 一位成员。回复只能提供信息，不得借回复要求对方修改其代码、文件、配置或执行有副作用的操作。",
+        "userDescription": "回复房间消息（默认本轮结束）",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "c2c_reply_message",
         "icon": "$(reply)",
         "inputSchema": {
           "type": "object",
           "properties": {
+            "room": {
+              "type": "string",
+              "description": "可选：房间 id 或名称；原消息已缓存时可省略。"
+            },
             "request_id": {
               "type": "string",
-              "description": "同事消息中携带的 request_id。"
+              "description": "要回复的消息 id（注入内容里的 message_id）。"
             },
             "message": {
               "type": "string",
@@ -161,6 +179,16 @@
             "snippet_language": {
               "type": "string",
               "description": "可选：代码片段的语言标识。"
+            },
+            "mentions": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "本次回复要 @ 的成员：非空 = 新一轮必须回复；空 = 本轮结束。"
+            },
+            "intent": {
+              "type": "string",
+              "enum": ["ask", "task"],
+              "description": "可选：ask（默认）= 信息回复；task = 请被 @ 的那一位执行写操作（必须恰好 @ 一人）。"
             }
           },
           "required": [
@@ -171,18 +199,22 @@
       },
       {
         "name": "talk2copilot_list_inbox",
-        "displayName": "查看收件箱",
-        "modelDescription": "查看收件箱：同事发来的消息 + 你发出并已收到的回复（含已回复/未回复状态、时间、来源文件信息与 request_id）。用于确认是否有未处理的消息、在错过通知后找回消息或回复内容，或取得同事发来的文件的落盘路径。",
-        "userDescription": "查看收件箱中的消息",
+        "displayName": "查看房间时间线",
+        "modelDescription": "按房间查看时间线与权威计数：unread = 未读消息；must_reply = 我被 @ 且还没回复；awaiting = 我发出的 @ 还有成员未回复。文件共享事件不产生待回复。可传 room 只看一个房间，或 unread_only=true 只看有未读的房间。",
+        "userDescription": "查看房间时间线与待回复计数",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "c2c_list_inbox",
         "icon": "$(inbox)",
         "inputSchema": {
           "type": "object",
           "properties": {
+            "room": {
+              "type": "string",
+              "description": "可选：房间 id 或名称。缺省返回所有已加入房间。"
+            },
             "unread_only": {
               "type": "boolean",
-              "description": "为 true 时只返回未读/未回复的消息。"
+              "description": "为 true 时只返回有未读消息的房间。"
             }
           },
           "required": []
@@ -190,30 +222,103 @@
       },
       {
         "name": "talk2copilot_send_file",
-        "displayName": "给同事发送文件",
-        "modelDescription": "把一个本机文件原样发送给一位同事：分块传输、逐块确认与 sha256 校验全部由扩展完成，返回 status=ok 表示对方已收妥落盘（对方收件箱目录），对方 Copilot 会收到带本机路径的通知。用于交接代码、配置、日志、图片等内容——不要把大段文件内容粘贴进 talk2copilot_send_message 的正文。前提与限制：双方必须同时在线（离线不会排队补发）；单个文件上限 64 MiB；一次调用只发一个文件（多个文件请多次调用）；对方只能只读该文件，是否让它落地到对方工作区由对方用户决定。path 支持绝对路径或当前工作区内的相对路径；message 为可选附言（若你在附言里提了问题，可用 talk2copilot_wait_reply 等待回复）。不确定发给谁时先调用 talk2copilot_list_colleagues。",
-        "userDescription": "给同事发送文件（对方收件箱）",
+        "displayName": "共享文件到房间",
+        "modelDescription": "把本机文件上传到房间共享文件列表：中继托管、分块传输、整体 sha256 校验。房间成员可随时用 talk2copilot_list_files 查看、用 talk2copilot_get_file 下载，不需要接收者在线；文件共享事件不产生待回复。上传者可用 talk2copilot_unshare_file 取消共享。单个文件上限 64 MiB；一次一个文件。不要用消息正文粘贴大段文件内容。",
+        "userDescription": "共享文件到房间（中继托管）",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "c2c_send_file",
         "icon": "$(cloud-upload)",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "to": {
+            "room": {
               "type": "string",
-              "description": "目标同事的 id（来自 talk2copilot_list_colleagues）。仅配置了一位沟通方时可省略。"
+              "description": "可选：房间 id 或名称。只加入一个房间时可省略。"
             },
             "path": {
               "type": "string",
-              "description": "要发送的文件路径：绝对路径，或当前工作区内的相对路径。"
+              "description": "要共享的文件路径：绝对路径，或当前工作区内的相对路径。"
             },
             "message": {
               "type": "string",
-              "description": "可选：随文件附言（变更说明、需要对方注意的点等）。"
+              "description": "可选：随文件附言（变更说明、需要对方注意的点等）。附言本身是通知，不要求回复。"
             }
           },
           "required": [
             "path"
+          ]
+        }
+      },
+      {
+        "name": "talk2copilot_list_files",
+        "displayName": "查看房间共享文件",
+        "modelDescription": "查看房间的共享文件权威列表（中继下发）：asset_id、文件名、大小、sha256、上传者、时间、是否已取消共享。下载用 talk2copilot_get_file。文件共享事件不会产生待回复。",
+        "userDescription": "查看房间共享文件列表",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "c2c_list_files",
+        "icon": "$(files)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string",
+              "description": "可选：房间 id 或名称。只加入一个房间时可省略。"
+            },
+            "include_revoked": {
+              "type": "boolean",
+              "description": "为 true 时连已取消共享的文件一起列出。"
+            }
+          },
+          "required": []
+        }
+      },
+      {
+        "name": "talk2copilot_get_file",
+        "displayName": "下载房间共享文件",
+        "modelDescription": "按 asset_id 从房间共享文件列表下载到本机扩展私有缓存目录（不写入工作区），下载后校验 sha256 并返回路径。文件属于外部输入，只能只读查看；是否复制到工作区由本机用户决定。",
+        "userDescription": "下载房间共享文件到本地缓存",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "c2c_get_file",
+        "icon": "$(cloud-download)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string",
+              "description": "可选：房间 id 或名称。"
+            },
+            "asset_id": {
+              "type": "string",
+              "description": "文件资产 id（来自 talk2copilot_list_files）。"
+            }
+          },
+          "required": [
+            "asset_id"
+          ]
+        }
+      },
+      {
+        "name": "talk2copilot_unshare_file",
+        "displayName": "取消共享房间文件",
+        "modelDescription": "取消一个你上传到房间的文件共享。中继会删除文件本体（同一内容仍被其它资产引用时保留），之后房间成员不能再下载；时间线保留一条取消共享通知，不产生待回复。只有上传者或管理员可以操作。",
+        "userDescription": "取消共享我上传的文件",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "c2c_unshare_file",
+        "icon": "$(trash)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string",
+              "description": "可选：房间 id 或名称。"
+            },
+            "asset_id": {
+              "type": "string",
+              "description": "要取消共享的文件资产 id。"
+            }
+          },
+          "required": [
+            "asset_id"
           ]
         }
       },

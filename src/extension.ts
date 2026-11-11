@@ -1,11 +1,11 @@
 import * as vscode from 'vscode';
-import { FileHub } from './files';
+import { AssetHub } from './assets';
 import { Injector } from './injector';
 import { disposeLogger, log, logError, showLogs } from './logger';
 import { ConsolePanel } from './panel';
-import { AdminDevice } from './protocol';
+import { AdminDevice, RoomSummary } from './protocol';
 import { StatusBar } from './statusBar';
-import { Store } from './store';
+import { CachedMessage, Store } from './store';
 import { registerTools, ReplyWaiter, ToolDeps } from './tools';
 import { RelayTransport } from './transport/relay';
 import { Transport, TransportStatus } from './transport/types';
@@ -16,20 +16,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   log('扩展已激活');
   const store = new Store(context);
   const waiters = new ReplyWaiter();
-  const injector = new Injector(
-    store,
-    waiters,
-    context.extensionUri,
-    env => {
-      const transport = currentTransport;
-      if (!transport) {
-        return Promise.reject(new Error('尚未连接中继'));
-      }
-      return transport.send(env);
-    },
-  );
-  const fileHub = new FileHub(store, () => currentTransport, arrival => injector.injectFile(arrival));
-  fileHub.cleanupStaleTransferFiles();
+  const injector = new Injector(store, waiters, context.extensionUri);
+  const assetHub = new AssetHub(store, () => currentTransport);
+  assetHub.cleanupStaleTransferFiles();
   let status: TransportStatus = { state: 'stopped', detail: '未启动' };
   let transportDisposables: vscode.Disposable[] = [];
 
@@ -78,6 +67,42 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     store.setAdminState(data.devices ?? [], data.bans ?? [], true);
   };
 
+  /** 从众中继同步已加入房间的增量消息与游标（连接成功、加入/退出房间后调用） */
+  const syncNow = async (): Promise<void> => {
+    const transport = currentTransport;
+    if (!transport) {
+      return;
+    }
+    const result = await transport.syncRooms(store.getCursors());
+    if (!result.ok) {
+      log(`[relay] 同步房间失败：${result.error ?? '未知原因'}`);
+      return;
+    }
+    const payload = (result.env?.payload ?? {}) as {
+      rooms?: Array<{ room?: RoomSummary; lastSeq?: number; messages?: CachedMessage[] }>;
+    };
+    const messages: CachedMessage[] = [];
+    const roomMap = new Map<string, RoomSummary>(store.getRooms().map(room => [room.id, room]));
+    for (const row of payload.rooms ?? []) {
+      if (row.room?.id) {
+        roomMap.set(row.room.id, row.room as RoomSummary);
+      }
+      if (Array.isArray(row.messages)) {
+        messages.push(...row.messages);
+      }
+      if (row.room?.id && Number.isFinite(Number(row.lastSeq))) {
+        store.setCursor(row.room.id, Number(row.lastSeq));
+      }
+    }
+    if (roomMap.size > 0) {
+      store.setRooms([...roomMap.values()]);
+    }
+    if (messages.length > 0) {
+      await store.upsertMessages(messages);
+    }
+    log(`[relay] 房间同步完成：${messages.length} 条消息`);
+  };
+
   const restart = async (): Promise<void> => {
     log('重启通道：中继模式');
     // 每次连接都记一笔历史（启动自动连接、点「连接」、切换中继都走这里）
@@ -94,17 +119,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     currentTransport = transport;
     transportDisposables.push(
       transport.onMessage(env => {
-        // 文件通道由 FileHub 接管，其余信封交给消息注入
-        if (!fileHub.handle(env)) {
-          void injector.handleIncoming(env);
-        }
+        void injector.handleIncoming(env);
       }),
       transport.onRejected(env => {
-        // 中继拒收回执（如与目标没有共同房间）：立刻终结等待中的工具调用，避免空等到超时
-        log(`中继拒收回执：${env.error ?? ''}（原消息 ${env.refId ?? ''}）`);
-        const notified = Boolean(env.refId) && waiters.fail(env.refId as string, env.error ?? '被中继拒绝');
-        if (!notified) {
-          void vscode.window.showWarningMessage(`Copilot2Copilot：消息未送达——${env.error ?? '被中继拒绝'}`);
+        // 中继拒收回执：工具层的发送 Promise 已按 refId 失败，这里只做事后提示
+        log(`中继拒收回执：${env.error ?? ''}（原请求 ${env.refId ?? ''}）`);
+        if (!env.refId) {
+          void vscode.window.showWarningMessage(`Copilot2Copilot：${env.error ?? '中继拒绝了请求'}`);
         }
       }),
       // 中继下发记忆变更：命中界面正在查看的房间时重新拉取（数据始终以中继为准）
@@ -115,6 +136,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         statusBar.update(s);
         if (s.state === 'online') {
           void refreshAdmin();
+          void syncNow();
         }
         panel.postState();
       }),
@@ -148,12 +170,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       ? currentTransport.controlOp(kind, op, payload)
       : Promise.resolve({ ok: false, error: '尚未连接中继，请在上方点「连接」后再试' }),
     refreshAdmin,
+    syncNow,
     manualInject: item => injector.forceInject(item),
-    queuedIds: () => currentTransport?.queuedIds() ?? [],
-    cancelQueued: id => currentTransport?.cancelQueued(id) ?? false,
+    openFilesDir: () => {
+      void vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(assetHub.cacheDir()));
+    },
+    listAssets: (roomId, includeRevoked) => assetHub.list(roomId, includeRevoked),
+    downloadAsset: (roomId, assetId, token) => assetHub.download(roomId, assetId, token),
+    revokeAsset: (roomId, assetId) => assetHub.revoke(roomId, assetId),
   });
 
-  const deps: ToolDeps = { store, waiters, getTransport: () => currentTransport, fileHub };
+  const deps: ToolDeps = { store, waiters, getTransport: () => currentTransport, assetHub };
   registerTools(context, deps);
 
   context.subscriptions.push(
@@ -170,6 +197,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     store.onDidChange(() => {
       statusBar.update(status);
       reportTrustIfChanged();
+      // 无人值守开关变化会影响 availability；reportProfile 内部会做去重
+      (currentTransport as { reportProfile?: () => void } | undefined)?.reportProfile?.();
     }),
     new vscode.Disposable(() => {
       void currentTransport?.stop();
@@ -194,8 +223,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 }
 
 export function deactivate(): void {
-  log('扩展已停用，向沟通方发出下线通告');
-  currentTransport?.sendOfflineNotice();
+  log('扩展已停用');
   void currentTransport?.stop();
   currentTransport = undefined;
   disposeLogger();

@@ -199,15 +199,16 @@ window.__ModuleLoader__.load({
     function groupInbox(inbox) {
       const groups = new Map();
       for (const item of inbox) {
-        const peer = item.from || '(未知)';
-        let group = groups.get(peer);
+        const roomId = item.roomId || '(未知房间)';
+        let group = groups.get(roomId);
         if (!group) {
-          group = { peer, items: [], unread: 0, last: item };
-          groups.set(peer, group);
+          group = { roomId, roomName: item.roomName || roomId, items: [], unread: 0, mentions: 0, last: item };
+          groups.set(roomId, group);
         }
         group.items.push(item);
         if ((item.at || 0) > (group.last.at || 0)) group.last = item;
-        if (item.kind !== 'reply' && !item.read) group.unread += 1;
+        if (!item.mine && !item.read) group.unread += 1;
+        if (Array.isArray(item.mentions) && item.mentions.length > 0) group.mentions += 1;
       }
       return [...groups.values()].sort((a, b) => (b.last.at || 0) - (a.last.at || 0));
     }
@@ -411,10 +412,10 @@ window.__ModuleLoader__.load({
       const profileReady = Boolean(self.role && self.scope);
       return h('div', { class: 'c2c-page' }, [
         h('div', { key: 'stats', class: 'c2c-stats' }, [
-          statCard('在线同事', peers.length),
+          statCard('在线成员', peers.length),
           statCard('已加入房间', joinedRooms),
           statCard('未读消息', unread),
-          statCard('已收文件', files.length),
+          statCard('共享文件', files.length),
         ]),
         h(Card, { key: 'conn', title: '连接状态' },
           h('div', null, [
@@ -472,7 +473,7 @@ window.__ModuleLoader__.load({
           }, [
             h('div', { key: 'h', class: 'c2c-conv-head' }, [
               h('b', { key: 'f' }, item.from || '(未知)'),
-              h('span', { key: 'k' }, item.kind === 'reply' ? '回复' : '消息'),
+              h('span', { key: 'k' }, item.mine ? '我' : (Array.isArray(item.mentions) && item.mentions.length > 0 ? '需要回复' : '消息')),
               h('span', { key: 't', style: { marginLeft: 'auto' } }, fmtTime(item.at)),
             ]),
             h('div', { key: 's', class: 'c2c-conv-sum' }, h(Clip, { value: item.text, len: 120 })),
@@ -1056,31 +1057,38 @@ window.__ModuleLoader__.load({
     function InboxPage({ inbox, selectedPeer, onSelect, onBack }) {
       if (selectedPeer) {
         const items = inbox
-          .filter((item) => (item.from || '(未知)') === selectedPeer)
+          .filter((item) => (item.roomId || '(未知房间)') === selectedPeer)
           .sort((a, b) => (a.at || 0) - (b.at || 0));
-        const unread = items.filter((item) => item.kind !== 'reply' && !item.read).length;
+        const unread = items.filter((item) => !item.mine && !item.read).length;
+        const roomName = items[0]?.roomName || selectedPeer;
         return h('div', { class: 'c2c-page' }, [
           h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
             h('button', { key: 'back', class: 'c2c-btn', type: 'button', onClick: onBack }, '← 返回'),
-            h('b', { key: 'peer' }, selectedPeer),
+            h('b', { key: 'room' }, roomName),
             unread > 0 ? h(Badge, { key: 'u', kind: 'danger' }, `${unread} 条未读`) : null,
           ]),
-          h('p', { key: 'hint', class: 'c2c-hint' }, '界面只读；回复请让 Copilot 调用 c2c_reply，request_id 保持原值。'),
+          h('p', { key: 'hint', class: 'c2c-hint' }, '界面只读；回复请让 Copilot 调用 c2c_reply。回复不继承原 @：要对方继续回答，必须在回复里显式 @ 对方。'),
           items.length === 0
-            ? h(Empty, { key: 'empty' }, '这个会话还没有消息。')
+            ? h(Empty, { key: 'empty' }, '这个房间还没有消息。')
             : h('div', { key: 'chat', class: 'c2c-chat' }, items.map((item, index) => h('div', {
               key: index,
-              class: 'c2c-bubble' + (item.kind === 'reply' ? ' reply' : ''),
+              class: 'c2c-bubble' + (item.mine ? ' reply' : ''),
             }, [
               h('div', { key: 'm', class: 'c2c-bubble-meta' }, [
                 h('b', { key: 'f' }, item.from || '(未知)'),
-                h('span', { key: 'k' }, item.kind === 'reply' ? '回复' : '消息'),
-                item.kind !== 'reply' && !item.read ? h(Badge, { key: 'u', kind: 'danger' }, '未读') : null,
+                h('span', { key: 'k' }, item.kind === 'asset-share'
+                  ? '共享文件'
+                  : item.kind === 'asset-revoke'
+                    ? '取消共享'
+                    : (item.mentions || []).length > 0 ? '需要回复' : '通知'),
+                (item.mentions || []).length > 0 ? h(Badge, { key: 'at', kind: 'warn' }, `@ ${item.mentions.join('、')}`) : null,
+                item.replyTo ? h(Badge, { key: 're', kind: 'ok' }, '回复') : null,
+                !item.mine && !item.read ? h(Badge, { key: 'u', kind: 'danger' }, '未读') : null,
                 h('span', { key: 't', style: { marginLeft: 'auto' } }, fmtTime(item.at)),
               ]),
               h('div', { key: 'x', class: 'c2c-bubble-text' }, item.text || '（空）'),
               item.requestId
-                ? h('div', { key: 'id', class: 'c2c-bubble-id' }, `request_id: ${item.requestId}`)
+                ? h('div', { key: 'id', class: 'c2c-bubble-id' }, `message_id: ${item.requestId}`)
                 : null,
             ]))),
         ]);
@@ -1088,22 +1096,23 @@ window.__ModuleLoader__.load({
 
       const conversations = groupInbox(inbox);
       return h('div', { class: 'c2c-page' }, [
-        h('p', { key: 'hint', class: 'c2c-hint' }, '按同事分组的收件箱。点进会话查看消息；未读条目会计入顶部角标。'),
+        h('p', { key: 'hint', class: 'c2c-hint' }, '按房间分组的会话时间线。被 @ 的成员必须回复；没有 @ 的消息是通知类，不产生待回复。'),
         conversations.length === 0
           ? h(Empty, { key: 'empty' }, '还没有收到消息。')
           : h('div', { key: 'list', class: 'c2c-convs' }, conversations.map((conv) => h('button', {
-            key: conv.peer,
+            key: conv.roomId,
             class: 'c2c-conv',
             type: 'button',
-            onClick: () => onSelect(conv.peer),
+            onClick: () => onSelect(conv.roomId),
           }, [
             h('div', { key: 'h', class: 'c2c-conv-head' }, [
-              h('b', { key: 'p' }, conv.peer),
+              h('b', { key: 'p' }, conv.roomName),
               conv.unread > 0 ? h(Badge, { key: 'u', kind: 'danger' }, `${conv.unread} 条未读`) : null,
+              conv.mentions > 0 ? h(Badge, { key: 'm', kind: 'warn' }, `@我 ${conv.mentions}`) : null,
               h('span', { key: 't', style: { marginLeft: 'auto' } }, fmtTime(conv.last.at)),
             ]),
             h('div', { key: 's', class: 'c2c-conv-sum' }, [
-              conv.last.kind === 'reply' ? '回复：' : '',
+              `${conv.last.from || '(未知)'}：`,
               h(Clip, { key: 'c', value: conv.last.text, len: 120 }),
             ]),
           ]))),
@@ -1112,20 +1121,21 @@ window.__ModuleLoader__.load({
 
     function FilesPage({ files }) {
       return h('div', { class: 'c2c-page' }, [
-        h('p', { key: 'hint', class: 'c2c-hint' }, '收到的文件保存在 DSH 私有目录（$DSH_HOME/copilot2copilot/files），不会写入工作区；重名自动加序号。'),
+        h('p', { key: 'hint', class: 'c2c-hint' }, '房间共享文件由中继托管，权威列表来自中继；下载请让 Copilot 调用 c2c_get_file，上传者可用 c2c_unshare_file 取消共享。文件事件不产生待回复。'),
         files.length === 0
-          ? h(Empty, { key: 'empty' }, '还没有收到文件。')
-          : files.map((file, index) => h('section', { key: file.id || index, class: 'c2c-file' }, [
+          ? h(Empty, { key: 'empty' }, '房间里还没有共享文件。')
+          : files.map((file, index) => h('section', { key: file.assetId || index, class: 'c2c-file' }, [
             h('div', { key: 'head', class: 'c2c-file-head' }, [
               h('b', { key: 'n' }, file.name || '(未命名)'),
               h('span', { key: 's', class: 'c2c-hint' }, fmtSize(file.size)),
-              file.recovered ? h(Badge, { key: 'r', kind: 'warn' }, '目录重建') : null,
-              h('span', { key: 't', class: 'c2c-hint', style: { marginLeft: 'auto' } }, fmtTime(file.at)),
+              file.revoked ? h(Badge, { key: 'r', kind: 'danger' }, '已取消共享') : null,
+              h('span', { key: 't', class: 'c2c-hint', style: { marginLeft: 'auto' } }, fmtTime(file.createdAt)),
             ]),
-            h('div', { key: 'm', class: 'c2c-hint' }, `来自 ${file.from || '(未知)'}${file.note ? ' · ' + file.note : ''}`),
+            h('div', { key: 'm', class: 'c2c-hint' }, `房间 ${file.roomName || file.roomId || '(未知)'} · 上传者 ${file.owner || '(未知)'}`),
             file.sha256 ? h('div', { key: 'sha', class: 'c2c-file-path' }, `sha256: ${file.sha256}`) : null,
-            h('div', { key: 'path', class: 'c2c-file-path' }, file.path || ''),
-            h('div', { key: 'action' }, h(CopyButton, { text: file.path, label: '复制路径' })),
+            file.assetId ? h('div', { key: 'aid', class: 'c2c-file-path' }, `asset_id: ${file.assetId}`) : null,
+            file.path ? h('div', { key: 'path', class: 'c2c-file-path' }, file.path) : null,
+            h('div', { key: 'action' }, h(CopyButton, { text: file.assetId || '', label: '复制 asset_id' })),
           ])),
       ]);
     }
@@ -1188,8 +1198,8 @@ window.__ModuleLoader__.load({
       const inbox = Array.isArray(state.inbox) ? state.inbox : [];
       const rooms = Array.isArray(state.rooms) ? state.rooms : [];
       const files = Array.isArray(state.files) ? state.files : [];
-      // /state 的 inbox 只给最近 50 条，未读总数以 Host 按完整收件箱统计的 state.unread 为准
-      const pageUnread = inbox.filter((item) => item.kind !== 'reply' && !item.read).length;
+      // /state 的 inbox 只给最近 50 条，未读总数以 Host 按完整时间线统计的 state.unread 为准
+      const pageUnread = inbox.filter((item) => !item.mine && !item.read).length;
       const unread = Math.max(Number(state.unread) || 0, pageUnread);
       const joinedRooms = rooms.filter((room) => room.joined).length;
       const dirty = isDraftDirty(draft, state.config);
@@ -1275,8 +1285,8 @@ window.__ModuleLoader__.load({
         { id: 'rooms', label: '房间', count: joinedRooms },
         { id: 'memory', label: '记忆' },
         ...(state.config.hasAdminToken ? [{ id: 'admin', label: '管理' }] : []),
-        { id: 'inbox', label: '收件箱', count: unread, alert: true },
-        { id: 'files', label: '已收文件', count: files.length },
+        { id: 'inbox', label: '房间时间线', count: unread, alert: true },
+        { id: 'files', label: '共享文件', count: files.length },
       ];
 
       const go = (next) => {

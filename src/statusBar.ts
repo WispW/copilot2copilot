@@ -18,8 +18,10 @@ export class StatusBar {
   }
 
   update(status: TransportStatus): void {
-    const unread = this.store.listMessages(200).filter(m => m.direction === 'in' && !m.done).length;
-    const badge = unread > 0 ? ` ${unread}` : '';
+    const rooms = this.store.getRooms().filter(room => room.joined);
+    const mustReply = rooms.reduce((sum, room) => sum + (room.mustReply ?? 0), 0);
+    const unreadMessages = rooms.reduce((sum, room) => sum + (room.unread ?? 0), 0);
+    const badge = mustReply > 0 ? ` ${mustReply}` : '';
     const missing = this.store.missingIdentityFields();
     const total = this.store.config.colleagues.length;
     const online = this.getOnlineIds().length;
@@ -47,8 +49,11 @@ export class StatusBar {
     const lines = [
       `${status.detail}${total > 0 ? ` · ${online}/${total} 同事在线` : ''}`,
     ];
-    if (unread > 0) {
-      lines.push(`未回复消息：${unread} 条`);
+    if (mustReply > 0) {
+      lines.push(`@我且未回复：${mustReply} 条`);
+    }
+    if (unreadMessages > 0) {
+      lines.push(`未读消息：${unreadMessages} 条`);
     }
     if (missing.length > 0) {
       lines.push(`注意：请先完善“我的档案”（缺少：${missing.join('、')}），未完成前无法与同事通信`);

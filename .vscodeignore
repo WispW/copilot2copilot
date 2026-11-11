@@ -27,5 +27,3 @@ AGENTS.md
 docs/**
 # DSH bundle 不属于 VS Code 扩展；其中可能含 .token / node_modules，绝不能进扩展包
 dsh/**
-# Android 客户端是独立工程（Gradle / SDK 缓存），不属于 VS Code 扩展
-android/**

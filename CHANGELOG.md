@@ -2,6 +2,40 @@
 
 版本号按发布日期命名（`YYYY.M.D`）。`-testN` 后缀是同一版本的测试包，不单独记录。
 
+## [2026.11.12]
+
+### 破坏性变更
+
+- **房间成为唯一会话单位**：取消私聊与点对点消息；所有消息进入房间时间线，房间成员可见。
+- **`@` 是“必须回复”标记**：`mentions` 非空 = 被 @ 的成员必须回复；为空 = 通知类，不产生待回复。回复**不继承**原消息的 @，要对方继续回答必须在回复里显式 @。
+- **发送默认不等待**：`send_message` / `c2c_send` 缺省立即返回；需要答案时传 `wait_seconds` 或调用 `wait_reply`。`reply_message` 默认本轮结束。
+- **中继持久化消息**：中继分配 `seq`/`ts`、按 `(from, id)` 幂等、回 ack、维护已读游标与待回复；离线成员上线后按游标同步，不再依赖内存离线队列。
+- **文件改为房间共享资产**：文件本体上传到中继（按房间隔离、content-addressed、sha256 校验），新增 `list_files` / `get_file` / `unshare_file`；文件事件不产生待回复，上传者或管理员可取消共享。
+- **删除 Android 与手机端逻辑**：移除 `android/`、`TALK2COPILOT_MOBILE_TOKEN`、`x-mobile-token`、`mobile` 身份与默认写权限；README 标注为后续重构计划。
+- **协议版本 = 扩展版本号**：取消独立 `PROTOCOL_VERSION` 与 `x-protocol`；扩展与 DSH 都按 `x-client-version` 与中继精确匹配。
+- **管理员全权限**：可读取所有房间的消息与文件、清理消息/资产、解散房间（解散即清除该房间全部数据）。
+- 版本号升至 `2026.11.12`（`package.json` / `RELAY_VERSION` / `dsh` 包同步）。
+
+### 新增
+
+- 房间消息日志（`messages/<roomId>.jsonl`）与已读游标（`cursors.json`），消息永久保留。
+- 房间共享资产库（`files/<roomId>/<sha256>` + `assets.json`），支持分块上传、断点续传、按需下载、去重与取消共享。
+- 管理员内容操作：`room-messages` / `room-assets` / `messages-purge` / `asset-purge`。
+- 扩展工具：`talk2copilot_list_files` / `talk2copilot_get_file` / `talk2copilot_unshare_file`；DSH 工具：`c2c_get_file` / `c2c_unshare_file`。
+- `/healthz` 增加消息数、资产数、资产字节、磁盘空间与数据目录。
+
+### 变更
+
+- 收件箱改为房间时间线；`@我`、等待回复与未读三个计数由中继下发。
+- 工具 `send_message` / `reply_message` / `wait_reply` / `list_inbox` 的语义与参数按 @ 模型调整。
+- 移除客户端的“自动回执”合成 reply、离线消息暂存队列与“取消排队”。
+- DSH 主机与面板同步到房间时间线、@ 与共享文件。
+
+### 修复
+
+- 每次收到消息都重复计算未读/待回复导致的界面口径不一致。
+- 文件共享被当成一条“未回复消息”的问题。
+
 ## [2026.10.30]
 
 ### 新增

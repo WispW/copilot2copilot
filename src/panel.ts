@@ -2,8 +2,8 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import { log, showLogs } from './logger';
 import { AdminMemoryFilters, AdminMemoryRoomStats, PanelState } from './panelTypes';
-import { ColleagueProfile, MemoryEntry, RoomCategory, RoomSummary } from './protocol';
-import { AppConfig, ColleagueConfig, HistoryItem, Store } from './store';
+import { ColleagueProfile, MemoryEntry, RoomAsset, RoomCategory, RoomSummary } from './protocol';
+import { AppConfig, CachedMessage, ColleagueConfig, Store } from './store';
 import { ControlResult, MemoryChange, TransportStatus } from './transport/types';
 
 interface PanelDeps {
@@ -15,12 +15,18 @@ interface PanelDeps {
   disconnect(): Promise<void>;
   control(kind: 'room' | 'admin' | 'memory', op: string, payload?: Record<string, unknown>): Promise<ControlResult>;
   refreshAdmin(): Promise<void>;
-  /** 收件箱「交给 Copilot」：无视无人值守开关，把该条记录注入当前对话 */
-  manualInject(item: HistoryItem): Promise<void>;
-  /** 还在本地待发队列里的消息 id（收件箱显示「取消排队」） */
-  queuedIds(): string[];
-  /** 取消一条还没发出的排队消息 */
-  cancelQueued(id: string): boolean;
+  /** 同步已加入房间的增量消息 */
+  syncNow(): Promise<void>;
+  /** 房间时间线「交给 Copilot」：无视无人值守开关，把该条记录注入当前对话 */
+  manualInject(item: CachedMessage): Promise<void>;
+  /** 打开文件缓存目录 */
+  openFilesDir(): void;
+  /** 中继权威文件列表 */
+  listAssets(roomId: string, includeRevoked?: boolean): Promise<RoomAsset[]>;
+  /** 下载共享文件到本地缓存 */
+  downloadAsset(roomId: string, assetId: string, token?: vscode.CancellationToken): Promise<{ path: string; asset: RoomAsset }>;
+  /** 上传者取消共享 */
+  revokeAsset(roomId: string, assetId: string): Promise<void>;
 }
 
 /** CSV 单元格转义：含引号/逗号/换行的内容整体加引号并转义内部引号 */
@@ -148,7 +154,7 @@ export class ConsolePanel {
       workspaceIdentity: this.store.workspaceIdentity,
       workspaceLabel: this.store.workspaceLabel(),
       status: this.deps.getStatus(),
-      messages: this.store.listMessages(50),
+      messages: this.store.listMessages(500),
       onlineIds: this.deps.getOnlineIds(),
       identityMissing: this.store.missingIdentityFields(),
       rooms: this.store.getRooms(),
@@ -158,7 +164,6 @@ export class ConsolePanel {
       relayInfo: this.store.getRelayInfo(),
       extensionVersion: this.store.extensionVersion,
       relays: this.store.getRelays(),
-      queuedIds: this.deps.queuedIds(),
     };
   }
 
@@ -346,6 +351,8 @@ export class ConsolePanel {
       roomId?: string;
       cursor?: string;
       includeDeleted?: boolean;
+      includeRevoked?: boolean;
+      assetId?: string;
       active?: boolean;
       mode?: 'list' | 'search';
       query?: string;
@@ -445,6 +452,7 @@ export class ConsolePanel {
           void vscode.window.showWarningMessage(`Copilot2Copilot：${result.error ?? '房间操作失败'}`);
         } else if (op === 'join') {
           void vscode.window.showInformationMessage(`Copilot2Copilot：已加入房间${roomName ? `「${roomName}」` : ''}，同房间成员会出现在列表中`);
+          void this.deps.syncNow();
         } else if (op === 'leave') {
           void vscode.window.showInformationMessage(`Copilot2Copilot：已退出房间${roomName ? `「${roomName}」` : ''}`);
         }
@@ -476,6 +484,13 @@ export class ConsolePanel {
           ? this.store.getCategories().find(category => category.id === payload.categoryId)?.name ?? ''
           : '';
         const result = await this.deps.control('admin', op, m.payload);
+        if (result.ok && (op === 'room-messages' || op === 'room-assets')) {
+          void this.panel?.webview.postMessage({
+            type: 'adminContent',
+            op,
+            ...(result.env?.payload ?? {}),
+          });
+        }
         if (!result.ok) {
           void vscode.window.showWarningMessage(`Copilot2Copilot：${result.error ?? '管理操作失败'}`);
         } else {
@@ -516,26 +531,18 @@ export class ConsolePanel {
         await this.store.clearMessages();
         break;
       case 'manualInject': {
-        const item: HistoryItem | undefined = typeof m.id === 'string' ? this.store.findMessage(m.id) : undefined;
+        const item: CachedMessage | undefined = typeof m.id === 'string' ? this.store.findMessage(m.id) : undefined;
         if (!item) {
           log(`[panel] 交给 Copilot：找不到记录 ${String(m.id)}`);
           break;
         }
-        log(`[panel] 交给 Copilot：注入记录 ${item.id}（来自 ${item.peerId}）`);
+        log(`[panel] 交给 Copilot：注入房间消息 ${item.id}（来自 ${item.from}，房间 ${item.roomId}）`);
         await this.deps.manualInject(item);
         break;
       }
       case 'openFilesDir': {
-        const dir = this.store.filesDir();
-        log(`[panel] 打开文件收件目录 ${dir}`);
-        try {
-          // openExternal 被系统拒绝时返回 false（不抛异常），两种失败都要给出路径提示
-          if (!(await vscode.env.openExternal(vscode.Uri.file(dir)))) {
-            throw new Error('系统未接受打开请求');
-          }
-        } catch {
-          void vscode.window.showWarningMessage(`Copilot2Copilot：无法自动打开收件目录，路径为 ${dir}`);
-        }
+        log('[panel] 打开共享文件缓存目录');
+        this.deps.openFilesDir();
         break;
       }
       case 'toggleColleague': {
@@ -566,12 +573,6 @@ export class ConsolePanel {
         this.postState();
         break;
       }
-      case 'setTrustMobileWrite': {
-        await this.store.setTrustMobileWrite(m.value === true);
-        log(`[panel] 人工终端默认写授权${m.value === true ? '已开启' : '已关闭'}`);
-        this.postState();
-        break;
-      }
       case 'useRelay': {
         const url = String(m.url ?? '');
         if (!url) {
@@ -596,19 +597,47 @@ export class ConsolePanel {
         void vscode.window.showInformationMessage(`Copilot2Copilot：已从历史中删除 ${url}，它保存的令牌也一并清除`);
         break;
       }
-      case 'cancelSend': {
-        const id = String(m.id ?? '');
-        if (!id) {
+      case 'assetList': {
+        const roomId = String(m.roomId ?? '');
+        if (!roomId) {
           break;
         }
-        if (this.deps.cancelQueued(id)) {
-          await this.store.markCanceled(id);
-          log(`[panel] 已取消排队消息 ${id}`);
-          void vscode.window.showInformationMessage('Copilot2Copilot：已取消这条待发送的消息，对方上线后不会再补发。');
-        } else {
-          void vscode.window.showWarningMessage('Copilot2Copilot：这条消息已经发出去了，无法取消。');
+        try {
+          const assets = await this.deps.listAssets(roomId, m.includeRevoked === true);
+          void this.panel?.webview.postMessage({ type: 'assetState', roomId, assets });
+        } catch (err) {
+          void this.panel?.webview.postMessage({ type: 'assetState', roomId, assets: [], error: (err as Error).message });
         }
-        this.postState();
+        break;
+      }
+      case 'assetDownload': {
+        const roomId = String(m.roomId ?? '');
+        const assetId = String(m.assetId ?? '');
+        if (!roomId || !assetId) {
+          break;
+        }
+        try {
+          const result = await this.deps.downloadAsset(roomId, assetId);
+          void vscode.window.showInformationMessage(`Copilot2Copilot：已下载 ${result.asset.name} 到 ${result.path}（sha256 已校验）`);
+        } catch (err) {
+          void vscode.window.showWarningMessage(`Copilot2Copilot：下载失败——${(err as Error).message}`);
+        }
+        break;
+      }
+      case 'assetRevoke': {
+        const roomId = String(m.roomId ?? '');
+        const assetId = String(m.assetId ?? '');
+        if (!roomId || !assetId) {
+          break;
+        }
+        try {
+          await this.deps.revokeAsset(roomId, assetId);
+          void vscode.window.showInformationMessage('Copilot2Copilot：已取消共享该文件');
+          const assets = await this.deps.listAssets(roomId, false);
+          void this.panel?.webview.postMessage({ type: 'assetState', roomId, assets });
+        } catch (err) {
+          void vscode.window.showWarningMessage(`Copilot2Copilot：取消共享失败——${(err as Error).message}`);
+        }
         break;
       }
       case 'cancelAllExecGrants': {
