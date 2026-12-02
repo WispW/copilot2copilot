@@ -19,21 +19,28 @@ export function notify(title: string, body: string, enabled = true): void {
 
 function systemNotify(title: string, body: string): Promise<void> {
   if (process.platform === 'linux') {
-    return run('notify-send', ['-a', 'Copilot2Copilot', '-u', 'normal', title, body]);
+    // -- 终止选项解析：标题/正文即使以 - 开头也只作为文本参数
+    return run('linux', ['-a', 'Copilot2Copilot', '-u', 'normal', '--', title, body]);
   }
   if (process.platform === 'darwin') {
     const script = `display notification ${JSON.stringify(body)} with title ${JSON.stringify(title)}`;
-    return run('osascript', ['-e', script]);
+    return run('darwin', ['-e', script]);
   }
   return Promise.reject(new Error(`当前平台不支持系统通知：${process.platform}`));
 }
 
-/** 启动一次即忘的命令（只关心能否启动，不等待退出码） */
-function run(cmd: string, args: string[]): Promise<void> {
+/** 启动一次即忘的系统通知命令：可执行文件固定，绝不经过 shell */
+function run(platform: 'linux' | 'darwin', args: string[]): Promise<void> {
+  if (args.some(arg => typeof arg !== 'string' || arg.includes('\0'))) {
+    return Promise.reject(new Error('系统通知参数包含非法字符'));
+  }
   return new Promise<void>((resolve, reject) => {
     let child: ReturnType<typeof spawn>;
+    const options = { stdio: 'ignore' as const, detached: true, shell: false };
     try {
-      child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+      child = platform === 'linux'
+        ? spawn('notify-send', args, options)
+        : spawn('osascript', args, options);
     } catch (err) {
       reject(err);
       return;

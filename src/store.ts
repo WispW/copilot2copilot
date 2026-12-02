@@ -35,7 +35,7 @@ export interface RelayRecord {
 
 /**
  * 中继地址归一化：去空白、去结尾斜杠、协议与主机名小写（用于去重与令牌分键）。
- * 顺手兼容两种常见写法：只写内网 IP / 域名（192.168.5.20:8787）自动补 ws://；
+ * 未写协议时默认补 wss://，避免把令牌/消息发到明文连接；
  * 粘贴 http(s):// 也转成 ws(s)://（客户端自己会拼 /ws，重复的结尾 /ws 一并去掉）。
  */
 export function normalizeRelayUrl(url: string): string {
@@ -44,7 +44,7 @@ export function normalizeRelayUrl(url: string): string {
     return '';
   }
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
-    trimmed = `ws://${trimmed}`;
+    trimmed = `wss://${trimmed}`;
   }
   try {
     const parsed = new URL(trimmed);
@@ -55,6 +55,31 @@ export function normalizeRelayUrl(url: string): string {
   } catch {
     return trimmed.replace(/\/+$/, '');
   }
+}
+
+/** 只有本机回环地址允许明文 WebSocket，其余地址必须使用 wss:// */
+export function isLoopbackRelayHost(hostname: string): boolean {
+  const host = String(hostname ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost'
+    || host === '::1'
+    || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+/** 返回中继地址的安全问题；undefined 表示可以使用 */
+export function relayUrlSecurityError(url: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return '中继地址格式不正确';
+  }
+  if (parsed.protocol === 'ws:' && !isLoopbackRelayHost(parsed.hostname)) {
+    return '远程中继必须使用 wss://（仅 localhost / 127.0.0.1 / ::1 允许明文 WebSocket）';
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    return '中继地址必须以 wss:// 开头（本机回环地址可用明文 WebSocket）';
+  }
+  return undefined;
 }
 
 /** 令牌按中继分键存放：key 里带归一化地址，切换中继不用重新输令牌 */
@@ -108,7 +133,10 @@ function normalize(raw: Partial<AppConfig>): AppConfig {
       role: raw.identity?.role ?? '',
       scope: raw.identity?.scope ?? '',
     },
-    relay: { url: raw.relay?.url ?? '', autoConnect: raw.relay?.autoConnect !== false },
+    relay: {
+      url: normalizeRelayUrl(raw.relay?.url ?? ''),
+      autoConnect: raw.relay?.autoConnect !== false,
+    },
     relays: Array.isArray(raw.relays)
       ? [...new Map(
         raw.relays
@@ -323,6 +351,13 @@ export class Store {
   }
 
   async updateConfig(next: AppConfig): Promise<void> {
+    const nextUrl = normalizeRelayUrl(next.relay?.url ?? '');
+    if (nextUrl && nextUrl !== normalizeRelayUrl(this.cfg.relay.url)) {
+      const insecurity = relayUrlSecurityError(nextUrl);
+      if (insecurity) {
+        throw new Error(insecurity);
+      }
+    }
     this.cfg = normalize(next);
     fs.writeFileSync(this.configPath, JSON.stringify(this.cfg, null, 2), 'utf8');
     this.changeEmitter.fire();
@@ -742,6 +777,22 @@ export class Store {
       const legacyKey = kind === 'token' ? 'talk2copilot.token' : 'talk2copilot.adminToken';
       const legacy = await this.context.secrets.get(legacyKey);
       const scopedKey = relaySecretKey(kind, this.cfg.relay.url);
+      // 旧版本把未写协议的地址归一为明文 WebSocket；新版本默认 wss://，令牌分键会变化。
+      // 升级时把同一主机的旧明文分键迁移到当前 wss://，避免重连丢令牌。
+      const wsUrl = this.cfg.relay.url.startsWith('wss://')
+        ? this.cfg.relay.url.replace(/^wss:/, 'ws:')
+        : '';
+      const wsKey = wsUrl ? relaySecretKey(kind, wsUrl) : '';
+      if (wsKey && wsKey !== scopedKey) {
+        const previous = await this.context.secrets.get(wsKey);
+        if (previous) {
+          if (!(await this.context.secrets.get(scopedKey))) {
+            await this.context.secrets.store(scopedKey, previous);
+            log(`[store] 已把 ${wsUrl} 的${kind === 'token' ? '中继令牌' : '管理令牌'}迁移到 ${this.cfg.relay.url}`);
+          }
+          await this.context.secrets.delete(wsKey);
+        }
+      }
       if (legacy && !(await this.context.secrets.get(scopedKey))) {
         await this.context.secrets.store(scopedKey, legacy);
         log(`[store] 已把旧版${kind === 'token' ? '中继令牌' : '管理令牌'}迁移到当前中继名下`);
