@@ -425,6 +425,18 @@ function safePathId(value, label) {
   return text;
 }
 
+/**
+ * 清理旧数据时使用的路径片段：允许历史版本生成的非常规 id，
+ * 但仍拒绝分隔符、控制字符与 "." / ".."，避免清理动作本身逃出基础目录。
+ */
+function legacyPathId(value, label) {
+  const text = String(value || '');
+  if (!text || text === '.' || text === '..' || /[\u0000-\u001f\\/:*?"<>|]/.test(text)) {
+    throw new Error(`${label}不合法`);
+  }
+  return text;
+}
+
 function safeSha256(value) {
   const text = String(value || '').toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(text)) {
@@ -454,8 +466,20 @@ function pendingPath(roomId) {
   return path.join(PENDING_DIR, `${safePathId(roomId, '房间 id')}.json`);
 }
 
-function roomDirPath(roomId) {
-  return path.join(FILES_DIR, safePathId(roomId, '房间 id'));
+function messageLogPathForCleanup(roomId) {
+  return path.join(MESSAGES_DIR, `${legacyPathId(roomId, '房间 id')}.jsonl`);
+}
+
+function pendingPathForCleanup(roomId) {
+  return path.join(PENDING_DIR, `${legacyPathId(roomId, '房间 id')}.json`);
+}
+
+function roomDirPathForCleanup(roomId) {
+  return path.join(FILES_DIR, legacyPathId(roomId, '房间 id'));
+}
+
+function assetBlobPathForCleanup(roomId, sha256) {
+  return path.join(FILES_DIR, legacyPathId(roomId, '房间 id'), safeSha256(sha256));
 }
 
 /**
@@ -507,9 +531,9 @@ function loadPendingState(roomId) {
   }
 }
 
-function deletePendingState(roomId) {
+function deletePendingState(roomId, legacy = false) {
   try {
-    fs.rmSync(pendingPath(roomId), { force: true });
+    fs.rmSync(legacy ? pendingPathForCleanup(roomId) : pendingPath(roomId), { force: true });
   } catch (err) {
     log('warn', '删除待回复快照失败', { roomId, error: err.message });
   }
@@ -1203,13 +1227,13 @@ function purgeRoomData(roomId) {
   const roomLogData = roomLogs.get(roomId);
   const messages = roomLogData ? roomLogData.messages.length : 0;
   try {
-    fs.rmSync(messageLogPath(roomId), { force: true });
+    fs.rmSync(messageLogPathForCleanup(roomId), { force: true });
   } catch (err) {
     throw new Error(`删除消息日志失败：${err.message}`);
   }
   roomLogs.delete(roomId);
   clearUnreadCache(roomId);
-  deletePendingState(roomId);
+  deletePendingState(roomId, true);
   const assetIds = [...(roomAssets.get(roomId) || [])];
   const errors = [];
   for (const assetId of assetIds) {
@@ -1218,7 +1242,7 @@ function purgeRoomData(roomId) {
       continue;
     }
     try {
-      fs.rmSync(assetBlobPath(roomId, asset.sha256), { force: true });
+      fs.rmSync(assetBlobPathForCleanup(roomId, asset.sha256), { force: true });
     } catch (err) {
       errors.push(`资产 ${assetId}：${err.message}`);
     }
@@ -1226,7 +1250,7 @@ function purgeRoomData(roomId) {
   }
   roomAssets.delete(roomId);
   try {
-    fs.rmSync(roomDirPath(roomId), { recursive: true, force: true });
+    fs.rmSync(roomDirPathForCleanup(roomId), { recursive: true, force: true });
   } catch (err) {
     errors.push(`资产目录：${err.message}`);
   }
@@ -1248,13 +1272,13 @@ function purgeRoomMessagesOnly(roomId) {
   const roomLogData = roomLogs.get(roomId);
   const count = roomLogData ? roomLogData.messages.length : 0;
   try {
-    fs.rmSync(messageLogPath(roomId), { force: true });
+    fs.rmSync(messageLogPathForCleanup(roomId), { force: true });
   } catch (err) {
     throw new Error(`删除消息日志失败：${err.message}`);
   }
   roomLogs.delete(roomId);
   clearUnreadCache(roomId);
-  deletePendingState(roomId);
+  deletePendingState(roomId, true);
   for (const key of [...readCursors.keys()]) {
     if (key.endsWith(`\0${roomId}`)) {
       readCursors.delete(key);
