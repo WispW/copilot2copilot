@@ -8,7 +8,7 @@
  * 协议版本 = 扩展版本号（握手头 x-client-version，-testN 归一化）。
  * 不再维护独立的协议号：中继、扩展、DSH 必须同版本接入。
  */
-export const PROTOCOL_VERSION = '2026.11.12';
+export const PROTOCOL_VERSION = '2026.12.2';
 
 /** 房间共享资产：单个文件大小上限与上传/下载分块大小 */
 export const ASSET_MAX_BYTES = 64 * 1024 * 1024;

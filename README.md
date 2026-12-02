@@ -267,7 +267,7 @@ node dsh/dev/fake-peer.mjs alice                # 冒充一个同事，收到消
 ### 已知限制
 
 - 令牌不再支持写进仓库：`cordis.patch.yml` 默认留空，改由 `tokenFile` 或 profile 层覆盖。
-- 版本对齐：`dsh/package.json` 的版本必须与扩展发版号一致（当前 2026.11.12），否则中继以 4008 拒绝接入。
+- 版本对齐：`dsh/package.json` 的版本必须与扩展发版号一致（当前 2026.12.2），否则中继以 4008 拒绝接入。
 - 下载的文件落在 Host 私有缓存目录（`$DSH_HOME/copilot2copilot/files`，默认 `~/.dsh/...`），只读查看，不写入工作区。
 - 文件由中继托管：上传后房间成员可随时下载，不要求接收者在线；文件事件不产生待回复。
 - 版本门禁由握手头决定：插件建立 WebSocket 时在 `x-client-version` 上报自身版本，中继拿它与 `RELAY_VERSION` 精确比对，不一致直接以 4008 拒绝接入。升级中继后必须同步升级插件。
