@@ -655,7 +655,9 @@ export class ReplyMessageTool implements vscode.LanguageModelTool<ReplyInput> {
 /** 目标路径是否位于某个根目录内（含根目录本身） */
 function isPathInside(base: string, target: string): boolean {
   const rel = path.relative(base, target);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  // 只有精确的父目录段（..）或 ../ 前缀才算越界；..foo 是合法文件名
+  return rel === ''
+    || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 /**

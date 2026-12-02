@@ -415,7 +415,12 @@ export class ConsolePanel {
               };
             }),
           };
-          await this.store.updateConfig(merged);
+          try {
+            await this.store.updateConfig(merged);
+          } catch (err) {
+            void vscode.window.showWarningMessage(`Copilot2Copilot：${(err as Error).message}`);
+            break;
+          }
         }
         await this.store.setWorkspaceIdentity(m.identity ?? {});
         if (typeof m.token === 'string' && m.token.trim().length > 0) {
@@ -578,7 +583,12 @@ export class ConsolePanel {
         if (!url) {
           break;
         }
-        await this.store.setRelayUrl(url);
+        try {
+          await this.store.setRelayUrl(url);
+        } catch (err) {
+          void vscode.window.showWarningMessage(`Copilot2Copilot：${(err as Error).message}`);
+          break;
+        }
         await this.store.rememberRelay(url);
         log(`[panel] 切换到历史中继 ${url}`);
         await this.deps.restart();

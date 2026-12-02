@@ -59,47 +59,55 @@ export class AssetHub {
   /** 上传一个文件到房间，返回中继签发的资产与消息编号 */
   async shareFile(roomId: string, filePath: string, note: string, token: vscode.CancellationToken): Promise<AssetUploadResult> {
     const transport = this.transport();
-    let stat: fs.Stats;
+    // 只打开一次并全程使用同一个句柄：避免校验后路径被替换成符号链接，
+    // 导致 stat / 哈希 / 读取落到工作区外的另一个文件。
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    let fh: Awaited<ReturnType<typeof fs.promises.open>>;
     try {
-      stat = await fs.promises.stat(filePath);
+      fh = await fs.promises.open(filePath, flags);
     } catch {
       throw new Error(`找不到要发送的文件：${filePath}`);
     }
-    if (!stat.isFile()) {
-      throw new Error(`只能发送普通文件（当前路径不是文件）：${filePath}`);
-    }
-    if (stat.size > ASSET_MAX_BYTES) {
-      throw new Error(`文件 ${(stat.size / 1048576).toFixed(1)} MiB 超过上限 ${ASSET_MAX_BYTES / 1048576} MiB。`);
-    }
-    const name = path.basename(filePath);
-    const sha256 = await hashFile(filePath);
-    log(`[asset] 准备上传 ${name}（${stat.size} 字节，sha256 ${sha256.slice(0, 12)}…）→ 房间 ${roomId}`);
-
-    const begin = await transport.assetOp('upload-begin', {
-      roomId, name, size: stat.size, sha256, note: note || '',
-    });
-    if (!begin.ok) {
-      throw new Error(begin.error || '中继拒绝了上传请求');
-    }
-    const beginData = (begin.env?.payload ?? {}) as {
-      uploadId?: string; offset?: number; assetId?: string; messageId?: string; seq?: number; dedupe?: boolean;
-    };
-    if (beginData.dedupe && beginData.assetId && beginData.messageId) {
-      log(`[asset] 房间内已有相同文件，直接复用资产 ${beginData.assetId}`);
-      return {
-        assetId: beginData.assetId,
-        messageId: beginData.messageId,
-        seq: beginData.seq ?? 0,
-        dedupe: true,
-      };
-    }
-    const uploadId = beginData.uploadId;
-    if (!uploadId) {
-      throw new Error('中继未返回上传会话编号');
-    }
-    let offset = Number(beginData.offset) || 0;
-    const fh = await fs.promises.open(filePath, 'r');
     try {
+      let stat: fs.Stats;
+      try {
+        stat = await fh.stat();
+      } catch {
+        throw new Error(`找不到要发送的文件：${filePath}`);
+      }
+      if (!stat.isFile()) {
+        throw new Error(`只能发送普通文件（当前路径不是文件）：${filePath}`);
+      }
+      if (stat.size > ASSET_MAX_BYTES) {
+        throw new Error(`文件 ${(stat.size / 1048576).toFixed(1)} MiB 超过上限 ${ASSET_MAX_BYTES / 1048576} MiB。`);
+      }
+      const name = path.basename(filePath);
+      const sha256 = await hashHandle(fh);
+      log(`[asset] 准备上传 ${name}（${stat.size} 字节，sha256 ${sha256.slice(0, 12)}…）→ 房间 ${roomId}`);
+
+      const begin = await transport.assetOp('upload-begin', {
+        roomId, name, size: stat.size, sha256, note: note || '',
+      });
+      if (!begin.ok) {
+        throw new Error(begin.error || '中继拒绝了上传请求');
+      }
+      const beginData = (begin.env?.payload ?? {}) as {
+        uploadId?: string; offset?: number; assetId?: string; messageId?: string; seq?: number; dedupe?: boolean;
+      };
+      if (beginData.dedupe && beginData.assetId && beginData.messageId) {
+        log(`[asset] 房间内已有相同文件，直接复用资产 ${beginData.assetId}`);
+        return {
+          assetId: beginData.assetId,
+          messageId: beginData.messageId,
+          seq: beginData.seq ?? 0,
+          dedupe: true,
+        };
+      }
+      const uploadId = beginData.uploadId;
+      if (!uploadId) {
+        throw new Error('中继未返回上传会话编号');
+      }
+      let offset = Number(beginData.offset) || 0;
       const buf = Buffer.allocUnsafe(ASSET_CHUNK_BYTES);
       while (offset < stat.size) {
         if (token.isCancellationRequested) {
@@ -124,19 +132,19 @@ export class AssetHub {
           log(`[asset] 上传进度 ${name}：${offset}/${stat.size}`);
         }
       }
+      const end = await transport.assetOp('upload-end', { roomId, uploadId });
+      if (!end.ok) {
+        throw new Error(end.error || '中继未能完成上传');
+      }
+      const done = (end.env?.payload ?? {}) as { assetId?: string; messageId?: string; seq?: number };
+      if (!done.assetId || !done.messageId) {
+        throw new Error('中继未返回资产编号');
+      }
+      log(`[asset] 已共享 ${name} → 房间 ${roomId}（assetId=${done.assetId}）`);
+      return { assetId: done.assetId, messageId: done.messageId, seq: done.seq ?? 0 };
     } finally {
       await fh.close();
     }
-    const end = await transport.assetOp('upload-end', { roomId, uploadId });
-    if (!end.ok) {
-      throw new Error(end.error || '中继未能完成上传');
-    }
-    const done = (end.env?.payload ?? {}) as { assetId?: string; messageId?: string; seq?: number };
-    if (!done.assetId || !done.messageId) {
-      throw new Error('中继未返回资产编号');
-    }
-    log(`[asset] 已共享 ${name} → 房间 ${roomId}（assetId=${done.assetId}）`);
-    return { assetId: done.assetId, messageId: done.messageId, seq: done.seq ?? 0 };
   }
 
   /** 房间的权威文件列表 */
@@ -229,14 +237,19 @@ export class AssetHub {
   }
 }
 
-function hashFile(filePath: string): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const hash = createHash('sha256');
-    const stream = fs.createReadStream(filePath);
-    stream.on('data', chunk => hash.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(hash.digest('hex')));
-  });
+async function hashHandle(fh: Awaited<ReturnType<typeof fs.promises.open>>): Promise<string> {
+  const hash = createHash('sha256');
+  const buf = Buffer.allocUnsafe(ASSET_CHUNK_BYTES);
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await fh.read(buf, 0, ASSET_CHUNK_BYTES, offset);
+    if (bytesRead <= 0) {
+      break;
+    }
+    hash.update(buf.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+  return hash.digest('hex');
 }
 
 /** 只保留基名并剔除路径分隔符/控制字符，确保落点始终在缓存目录内 */

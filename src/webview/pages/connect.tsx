@@ -77,19 +77,19 @@ export function ConnectPage({ snap }: { snap: Snapshot }) {
           中继地址
           <input
             value={snap.draft.relayUrl}
-            placeholder="wss://relay.example.com（本机调试可用 ws://127.0.0.1:8787）"
+            placeholder="wss://relay.example.com（本机调试可直连 127.0.0.1:8787）"
             onInput={e => updateDraft({ relayUrl: e.currentTarget.value })}
           />
         </label>
         <Hint>
           远程中继必须使用 <code>wss://</code>；只有 <code>localhost</code>、
-          <code>127.0.0.1</code>、<code>::1</code> 允许明文 <code>ws://</code>。
+          <code>127.0.0.1</code>、<code>::1</code> 允许明文连接。
           局域网或跨网络请给中继配置 TLS 反向代理（或 SSH 隧道）后填
           <code>wss://</code> 地址。
         </Hint>
         {/^ws:\/\//i.test(state.config.relay.url) && (
           <div class="banner">
-            当前地址使用 ws://：仅本机回环地址允许，远程 ws:// 会被拒绝。
+            当前地址使用明文 WebSocket：仅本机回环地址允许，远程明文连接会被拒绝。
             令牌与消息在明文链路上不加密。
           </div>
         )}

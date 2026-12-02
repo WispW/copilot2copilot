@@ -54,7 +54,7 @@ function toHttpUrl(wsUrl) {
   return wsUrl.replace(/^ws/, 'http').replace(/\/+$/, '');
 }
 
-/** 只有本机回环地址允许明文 ws://，其余地址必须使用 wss:// */
+/** 只有本机回环地址允许明文 WebSocket，其余地址必须使用 wss:// */
 function isLoopbackHost(hostname) {
   const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   return host === 'localhost' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host);
@@ -68,10 +68,10 @@ function relayUrlSecurityError(url) {
     return '中继地址不合法';
   }
   if (parsed.protocol === 'ws:' && !isLoopbackHost(parsed.hostname)) {
-    return '远程中继必须使用 wss://（仅 localhost / 127.0.0.1 / ::1 允许 ws://）';
+    return '远程中继必须使用 wss://（仅 localhost / 127.0.0.1 / ::1 允许明文 WebSocket）';
   }
   if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-    return '中继地址必须以 ws:// 或 wss:// 开头';
+    return '中继地址必须以 wss:// 开头（本机回环地址可用明文 WebSocket）';
   }
   return '';
 }
@@ -772,10 +772,10 @@ export function apply(ctx, config = {}) {
       return { error: `中继地址不合法：${url}` };
     }
     if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-      return { error: '中继地址必须以 ws:// 或 wss:// 开头' };
+      return { error: '中继地址必须以 wss:// 开头（本机回环地址可用明文 WebSocket）' };
     }
     if (!parsed.hostname) return { error: '中继地址缺少主机名' };
-    const insecurity = relayUrlSecurityError(parsed.origin);
+    const insecurity = relayUrlSecurityError(url);
     if (insecurity) return { error: insecurity };
     // 连接时会在末尾拼 /ws?id=...，带路径的地址拼出来是坏的，直接拒掉
     if (parsed.pathname && parsed.pathname !== '/') {

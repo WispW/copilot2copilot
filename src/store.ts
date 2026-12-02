@@ -57,7 +57,7 @@ export function normalizeRelayUrl(url: string): string {
   }
 }
 
-/** 只有本机回环地址允许明文 ws://，其余地址必须使用 wss:// */
+/** 只有本机回环地址允许明文 WebSocket，其余地址必须使用 wss:// */
 export function isLoopbackRelayHost(hostname: string): boolean {
   const host = String(hostname ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   return host === 'localhost'
@@ -74,10 +74,10 @@ export function relayUrlSecurityError(url: string): string | undefined {
     return '中继地址格式不正确';
   }
   if (parsed.protocol === 'ws:' && !isLoopbackRelayHost(parsed.hostname)) {
-    return '远程中继必须使用 wss://（仅 localhost / 127.0.0.1 / ::1 允许 ws://）';
+    return '远程中继必须使用 wss://（仅 localhost / 127.0.0.1 / ::1 允许明文 WebSocket）';
   }
   if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-    return '中继地址必须以 ws:// 或 wss:// 开头';
+    return '中继地址必须以 wss:// 开头（本机回环地址可用明文 WebSocket）';
   }
   return undefined;
 }
@@ -351,6 +351,13 @@ export class Store {
   }
 
   async updateConfig(next: AppConfig): Promise<void> {
+    const nextUrl = normalizeRelayUrl(next.relay?.url ?? '');
+    if (nextUrl && nextUrl !== normalizeRelayUrl(this.cfg.relay.url)) {
+      const insecurity = relayUrlSecurityError(nextUrl);
+      if (insecurity) {
+        throw new Error(insecurity);
+      }
+    }
     this.cfg = normalize(next);
     fs.writeFileSync(this.configPath, JSON.stringify(this.cfg, null, 2), 'utf8');
     this.changeEmitter.fire();
@@ -770,6 +777,22 @@ export class Store {
       const legacyKey = kind === 'token' ? 'talk2copilot.token' : 'talk2copilot.adminToken';
       const legacy = await this.context.secrets.get(legacyKey);
       const scopedKey = relaySecretKey(kind, this.cfg.relay.url);
+      // 旧版本把未写协议的地址归一为明文 WebSocket；新版本默认 wss://，令牌分键会变化。
+      // 升级时把同一主机的旧明文分键迁移到当前 wss://，避免重连丢令牌。
+      const wsUrl = this.cfg.relay.url.startsWith('wss://')
+        ? this.cfg.relay.url.replace(/^wss:/, 'ws:')
+        : '';
+      const wsKey = wsUrl ? relaySecretKey(kind, wsUrl) : '';
+      if (wsKey && wsKey !== scopedKey) {
+        const previous = await this.context.secrets.get(wsKey);
+        if (previous) {
+          if (!(await this.context.secrets.get(scopedKey))) {
+            await this.context.secrets.store(scopedKey, previous);
+            log(`[store] 已把 ${wsUrl} 的${kind === 'token' ? '中继令牌' : '管理令牌'}迁移到 ${this.cfg.relay.url}`);
+          }
+          await this.context.secrets.delete(wsKey);
+        }
+      }
       if (legacy && !(await this.context.secrets.get(scopedKey))) {
         await this.context.secrets.store(scopedKey, legacy);
         log(`[store] 已把旧版${kind === 'token' ? '中继令牌' : '管理令牌'}迁移到当前中继名下`);
