@@ -160,6 +160,10 @@ export class AssetHub {
   /** 按需下载到本地缓存；校验 sha256 后返回落盘路径 */
   async download(roomId: string, assetId: string, token?: vscode.CancellationToken): Promise<{ path: string; asset: RoomAsset }> {
     const transport = this.transport();
+    // room_id / asset_id 都由中继签发；拒绝任何可能参与路径拼接的异常值
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(roomId)) {
+      throw new Error('room_id 格式不正确');
+    }
     // asset_id 由中继签发；先做格式与路径双重校验，避免 ../ 之类把临时文件删到缓存外
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(assetId)) {
       throw new Error('asset_id 格式不正确');

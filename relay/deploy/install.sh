@@ -171,7 +171,7 @@ fi
 echo
 echo "安装完成。客户端「连接 → 中继模式」填写："
 echo "  地址 wss://<你的域名>   （需由 TLS 反向代理 / 隧道转发到本机 ${port} 端口）"
-echo "       本机调试可直连 ws://127.0.0.1:${port}；远程与非回环地址必须 wss://"
+echo "       本机调试可直连 127.0.0.1:${port} 的明文 WebSocket；远程与非回环地址必须 wss://"
 echo "  密码见 sudo cat $ENV_FILE"
 echo "  管理令牌（可选，用于踢出/封禁/管理所有房间）见同一文件；不使用可留空。"
 echo "  注意：扩展版本必须与本中继版本一致（$(norm_version "${repo_version:-见 package.json}")，-testN / -testN.M 测试包后缀会被忽略），否则中继会拒绝接入（4008）。"
