@@ -231,7 +231,7 @@
       {
         "name": "talk2copilot_send_file",
         "displayName": "共享文件到房间",
-        "modelDescription": "把本机文件上传到房间共享文件列表：中继托管、分块传输、整体 sha256 校验。房间成员可随时用 talk2copilot_list_files 查看、用 talk2copilot_get_file 下载，不需要接收者在线；文件共享事件不产生待回复。上传者可用 talk2copilot_unshare_file 取消共享。单个文件上限 64 MiB；一次一个文件。不要用消息正文粘贴大段文件内容。",
+        "modelDescription": "把当前工作区内的文件上传到房间共享文件列表：中继托管、分块传输、整体 sha256 校验。房间成员可随时用 talk2copilot_list_files 查看、用 talk2copilot_get_file 下载，不需要接收者在线；文件共享事件不产生待回复。上传者可用 talk2copilot_unshare_file 取消共享。单个文件上限 64 MiB；一次一个文件。不要用消息正文粘贴大段文件内容。",
         "userDescription": "共享文件到房间（中继托管）",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "c2c_send_file",
@@ -245,7 +245,7 @@
             },
             "path": {
               "type": "string",
-              "description": "要共享的文件路径：绝对路径，或当前工作区内的相对路径。"
+              "description": "要共享的文件路径：当前工作区内的相对路径；绝对路径也必须位于当前工作区内。工作区外路径会被拒绝。"
             },
             "message": {
               "type": "string",

@@ -652,28 +652,64 @@ export class ReplyMessageTool implements vscode.LanguageModelTool<ReplyInput> {
   }
 }
 
-/** 解析要发送的文件路径：支持绝对路径与工作区内的相对路径 */
+/** 目标路径是否位于某个根目录内（含根目录本身） */
+function isPathInside(base: string, target: string): boolean {
+  const rel = path.relative(base, target);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * 解析要共享的文件路径：只允许工作区内文件。
+ * 相对路径按工作区根目录解析；绝对路径也必须在某个工作区根目录内。
+ * 同时拒绝 .. 段、NUL 与符号链接逃逸，防止把工作区外的文件上传到房间。
+ */
 function resolveFilePath(input: string | undefined): string {
   const raw = (input ?? '').trim();
   if (!raw) {
     throw new Error('请提供要发送的文件路径（path）。');
   }
-  if (path.isAbsolute(raw)) {
-    return raw;
+  if (raw.includes('\0')) {
+    throw new Error('文件路径包含非法字符。');
+  }
+  if (raw.split(/[\\/]+/).includes('..')) {
+    throw new Error('文件路径不能包含 .. 段。');
   }
   const folders = vscode.workspace.workspaceFolders ?? [];
-  const hits = folders.map(f => path.join(f.uri.fsPath, raw)).filter(p => fs.existsSync(p));
-  if (hits.length === 1) {
-    return hits[0];
+  if (folders.length === 0) {
+    throw new Error('当前未打开工作区，无法解析共享文件路径。');
   }
-  if (hits.length > 1) {
-    throw new Error(`当前工作区有多个根目录，相对路径 ${raw} 有歧义，请改用绝对路径。`);
+  const roots = folders.map(folder => path.resolve(folder.uri.fsPath));
+  const candidates = path.isAbsolute(raw)
+    ? [path.resolve(raw)]
+    : roots.map(root => path.resolve(root, raw));
+  const existing = candidates.filter(candidate => fs.existsSync(candidate));
+  if (existing.length > 1) {
+    throw new Error(`当前工作区有多个根目录，相对路径 ${raw} 有歧义，请改用工作区内更明确的路径。`);
   }
-  if (folders.length === 1) {
-    // 不存在时也补成完整路径，让后续报错能指出实际查找位置
-    return path.join(folders[0].uri.fsPath, raw);
+  if (existing.length === 0 && candidates.length > 1) {
+    throw new Error(`无法解析相对路径 ${raw}：当前工作区有多个根目录，请改用工作区内更明确的路径。`);
   }
-  throw new Error(`无法解析相对路径 ${raw}：当前未打开工作区，请改用绝对路径。`);
+  const target = existing[0] ?? candidates[0];
+  const root = roots.find(base => isPathInside(base, target));
+  if (!root) {
+    throw new Error(`文件路径必须位于当前工作区内：${raw}`);
+  }
+  // 文件存在时用 realpath 复核，防止工作区内符号链接指向工作区外
+  if (fs.existsSync(target)) {
+    const realTarget = fs.realpathSync(target);
+    const realRoots = roots.map(base => {
+      try {
+        return fs.realpathSync(base);
+      } catch {
+        return base;
+      }
+    });
+    if (!realRoots.some(base => isPathInside(base, realTarget))) {
+      throw new Error(`文件路径经符号链接指向工作区外，已拒绝：${raw}`);
+    }
+    return realTarget;
+  }
+  return target;
 }
 
 function formatSize(bytes: number): string {
