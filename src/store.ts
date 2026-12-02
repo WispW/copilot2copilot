@@ -35,7 +35,7 @@ export interface RelayRecord {
 
 /**
  * 中继地址归一化：去空白、去结尾斜杠、协议与主机名小写（用于去重与令牌分键）。
- * 顺手兼容两种常见写法：只写内网 IP / 域名（192.168.5.20:8787）自动补 ws://；
+ * 未写协议时默认补 wss://，避免把令牌/消息发到明文连接；
  * 粘贴 http(s):// 也转成 ws(s)://（客户端自己会拼 /ws，重复的结尾 /ws 一并去掉）。
  */
 export function normalizeRelayUrl(url: string): string {
@@ -44,7 +44,7 @@ export function normalizeRelayUrl(url: string): string {
     return '';
   }
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
-    trimmed = `ws://${trimmed}`;
+    trimmed = `wss://${trimmed}`;
   }
   try {
     const parsed = new URL(trimmed);
@@ -55,6 +55,31 @@ export function normalizeRelayUrl(url: string): string {
   } catch {
     return trimmed.replace(/\/+$/, '');
   }
+}
+
+/** 只有本机回环地址允许明文 ws://，其余地址必须使用 wss:// */
+export function isLoopbackRelayHost(hostname: string): boolean {
+  const host = String(hostname ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost'
+    || host === '::1'
+    || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+/** 返回中继地址的安全问题；undefined 表示可以使用 */
+export function relayUrlSecurityError(url: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return '中继地址格式不正确';
+  }
+  if (parsed.protocol === 'ws:' && !isLoopbackRelayHost(parsed.hostname)) {
+    return '远程中继必须使用 wss://（仅 localhost / 127.0.0.1 / ::1 允许 ws://）';
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    return '中继地址必须以 ws:// 或 wss:// 开头';
+  }
+  return undefined;
 }
 
 /** 令牌按中继分键存放：key 里带归一化地址，切换中继不用重新输令牌 */
@@ -108,7 +133,10 @@ function normalize(raw: Partial<AppConfig>): AppConfig {
       role: raw.identity?.role ?? '',
       scope: raw.identity?.scope ?? '',
     },
-    relay: { url: raw.relay?.url ?? '', autoConnect: raw.relay?.autoConnect !== false },
+    relay: {
+      url: normalizeRelayUrl(raw.relay?.url ?? ''),
+      autoConnect: raw.relay?.autoConnect !== false,
+    },
     relays: Array.isArray(raw.relays)
       ? [...new Map(
         raw.relays

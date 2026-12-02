@@ -19,9 +19,9 @@
  *
  * 端点：/  存活文本；/healthz  JSON 状态（含中继版本与协议号，不含任何 id）
  *       /peers  在线 id 列表（需令牌），供客户端连接前自查 id 是否被占用
- * 接入方式：隧道 / 反向代理（wss://relay.example.com）与**局域网直连**（ws://<内网 IP>:PORT）
- *       同时可用——监听 0.0.0.0 时两者共享同一份在线名单、房间与离线队列；内网直连为明文，
- *       仅建议在可信内网使用（同样受令牌与版本门禁约束）。启动日志会打印可用的局域网地址。
+ * 接入方式：对外必须经 TLS 反向代理 / 隧道以 wss:// 接入；本机回环地址
+ *       （127.0.0.1 / ::1 / localhost）允许直连 ws:// 用于开发调试。
+ *       中继自身只监听 HTTP/WS，TLS 终止在反向代理或隧道层完成。
  * 版本门禁：客户端须在握手头 x-client-version 上报扩展版本（-testN / -testN.M 后缀忽略），
  *       与中继 RELAY_VERSION 不一致即拒绝（4008）——中继与扩展必须同步升级。
  * 关闭码：4001 令牌不正确；4002 未声明 id；4003 id 为保留地址 server；4005 同 id 已被在线连接占用
@@ -228,8 +228,9 @@ function clientIpOf(req) {
 }
 
 /**
- * 本机可用的局域网 IPv4 地址。中继监听 0.0.0.0 时同一端口既服务隧道，也服务局域网直连
- * （内网设备在扩展里填 ws://<这些地址>:PORT 即可），启动日志把它们打出来方便发给同事。
+ * 本机可用的局域网 IPv4 地址。中继监听 0.0.0.0 时只暴露 HTTP/WS 端口，
+ * 对外必须由 TLS 反向代理或隧道转成 wss://；这里只打印监听地址供部署核对，
+ * 不再生成明文 ws:// 接入地址。
  */
 function lanAddresses() {
   const out = [];
@@ -246,7 +247,7 @@ function lanAddresses() {
   for (const [name, addrs] of Object.entries(ifaces)) {
     for (const addr of addrs || []) {
       if (addr.family === 'IPv4' && !addr.internal) {
-        out.push({ iface: name, url: `ws://${addr.address}:${PORT}` });
+        out.push({ iface: name, address: `${addr.address}:${PORT}` });
       }
     }
   }
@@ -3604,10 +3605,10 @@ server.listen(PORT, HOST, () => {
     // 避免与前面的降级 WARN 语义矛盾
     const urls = lanAddresses();
     if (urls.length > 0) {
-      log('info', '局域网直连地址（内网设备可填进扩展的「中继地址」）', { urls });
+      log('info', '局域网监听地址（对外请经 TLS 反向代理 / 隧道以 wss:// 接入）', { urls });
     }
   }
   if (!TOKEN) {
-    log('warn', '未设置 TALK2COPILOT_TOKEN：任何能访问该端口的人都能接入，局域网直连 / 隧道暴露时必须设置令牌');
+    log('warn', '未设置 TALK2COPILOT_TOKEN：任何能访问该端口的人都能接入，对外暴露（反向代理 / 隧道 / 内网）时必须设置令牌');
   }
 });

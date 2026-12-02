@@ -330,10 +330,10 @@ window.__ModuleLoader__.load({
           h('p', { key: 'hint2', class: 'c2c-hint' }, '连接在三种时机发起：DSH 启动时自动一次（可在下面关掉）、点「重试连接」时，以及断开后的自动重连（1s→30s）。'),
         ])),
         h(Card, { key: 'relay', title: '中继服务器' }, h('div', { class: 'c2c-form' }, [
-          field('中继地址', 'relayUrl', { placeholder: 'wss://relay.example.com 或 ws://192.168.5.20:8787' }),
-          h('p', { key: 'hint', class: 'c2c-hint' }, '跨网络填 wss://；局域网直连填内网地址即可（只写 IP:端口 会自动补 ws://）。'),
+          field('中继地址', 'relayUrl', { placeholder: 'wss://relay.example.com（本机调试可用 ws://127.0.0.1:8787）' }),
+          h('p', { key: 'hint', class: 'c2c-hint' }, '远程中继必须使用 wss://；只有 localhost / 127.0.0.1 / ::1 允许 ws://。局域网或跨网络请经 TLS 反向代理或 SSH 隧道接入。'),
           usingPlainWs
-            ? h('div', { key: 'ws', class: 'c2c-banner' }, '当前用 ws:// 明文连接：令牌与消息在链路上不加密，只建议在可信内网使用。')
+            ? h('div', { key: 'ws', class: 'c2c-banner' }, '当前地址使用 ws://：仅本机回环地址允许，远程 ws:// 会被拒绝；令牌与消息在明文链路上不加密。')
             : null,
           field('中继令牌（可选）', 'token', {
             type: 'password',

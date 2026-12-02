@@ -4,7 +4,7 @@ import { request as httpsRequest } from 'https';
 import { RawData, WebSocket } from 'ws';
 import { log, logError } from '../logger';
 import { isEnvelope, makeEnvelope, MessageEnvelope } from '../protocol';
-import { Store } from '../store';
+import { relayUrlSecurityError, Store } from '../store';
 import {
   AssetUploadResult, ControlResult, MemoryChange, SendRoomMessageInput, SendRoomMessageResult,
   Transport, TransportStatus,
@@ -260,6 +260,12 @@ export class RelayTransport implements Transport {
       const missing = [!url ? '中继服务器地址' : '', !myId ? '档案 id' : ''].filter(Boolean).join('与');
       log(`[relay] 未配置${missing}，无法连接`);
       this.statusEmitter.fire({ state: 'offline', detail: `未配置${missing}，请填写后点「保存并应用」` });
+      return;
+    }
+    const insecure = relayUrlSecurityError(url);
+    if (insecure) {
+      log(`[relay] 拒绝不安全的中继地址：${insecure}`);
+      this.statusEmitter.fire({ state: 'offline', detail: insecure });
       return;
     }
     this.statusEmitter.fire({

@@ -54,6 +54,28 @@ function toHttpUrl(wsUrl) {
   return wsUrl.replace(/^ws/, 'http').replace(/\/+$/, '');
 }
 
+/** 只有本机回环地址允许明文 ws://，其余地址必须使用 wss:// */
+function isLoopbackHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+function relayUrlSecurityError(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return '中继地址不合法';
+  }
+  if (parsed.protocol === 'ws:' && !isLoopbackHost(parsed.hostname)) {
+    return '远程中继必须使用 wss://（仅 localhost / 127.0.0.1 / ::1 允许 ws://）';
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    return '中继地址必须以 ws:// 或 wss:// 开头';
+  }
+  return '';
+}
+
 /**
  * 判断文件是否在允许外发的目录内（用 realpath 防符号链接逃逸）。
  * 独立导出便于测试；allowAny 只应由显式配置开启。
@@ -733,7 +755,7 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 校验并规范化中继地址：只接受 ws/wss 且有主机名。
+   * 校验并规范化中继地址：只接受 ws/wss 且有主机名；远程地址必须 wss。
    * 非法值必须在落盘前拦住——config.json 会被每次启动读取，一条坏地址会让插件
    * 之后每次启动都连不上，而 `new WebSocket()` 对非法 URL 是直接抛异常的。
    */
@@ -741,7 +763,7 @@ export function apply(ctx, config = {}) {
     let url = String(raw || '').trim();
     if (!url) return { url: '' };
     if (/^https?:\/\//i.test(url)) url = url.replace(/^http/i, 'ws');
-    if (!/^wss?:\/\//i.test(url)) url = 'ws://' + url;
+    if (!/^wss?:\/\//i.test(url)) url = 'wss://' + url;
     if (url.length > 300) return { error: '中继地址过长' };
     let parsed;
     try {
@@ -753,6 +775,8 @@ export function apply(ctx, config = {}) {
       return { error: '中继地址必须以 ws:// 或 wss:// 开头' };
     }
     if (!parsed.hostname) return { error: '中继地址缺少主机名' };
+    const insecurity = relayUrlSecurityError(parsed.origin);
+    if (insecurity) return { error: insecurity };
     // 连接时会在末尾拼 /ws?id=...，带路径的地址拼出来是坏的，直接拒掉
     if (parsed.pathname && parsed.pathname !== '/') {
       return { error: '中继地址只填到主机与端口，不要带路径' };
@@ -1449,6 +1473,11 @@ export function apply(ctx, config = {}) {
     if (disposed) return;
     if (!cfg.relayUrl || !cfg.id) {
       setStatus('offline', '未配置中继地址或 id');
+      return;
+    }
+    const insecurity = relayUrlSecurityError(cfg.relayUrl);
+    if (insecurity) {
+      setStatus('offline', insecurity);
       return;
     }
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;

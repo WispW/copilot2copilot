@@ -9,14 +9,14 @@ const STATE_LABEL: Record<string, string> = {
   offline: '已断开',
 };
 
-/** 与扩展侧 normalizeRelayUrl 同一口径：补默认协议、去结尾斜杠、协议与主机小写（用于「当前」标记比对） */
+/** 与扩展侧 normalizeRelayUrl 同一口径：未写协议默认补 wss、去结尾斜杠、协议与主机小写（用于「当前」标记比对） */
 function normalizeRelay(u: string): string {
   let text = (u ?? '').trim();
   if (!text) {
     return '';
   }
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
-    text = `ws://${text}`;
+    text = `wss://${text}`;
   }
   try {
     const parsed = new URL(text);
@@ -77,18 +77,20 @@ export function ConnectPage({ snap }: { snap: Snapshot }) {
           中继地址
           <input
             value={snap.draft.relayUrl}
-            placeholder="wss://relay.example.com 或 ws://192.168.5.20:8787"
+            placeholder="wss://relay.example.com（本机调试可用 ws://127.0.0.1:8787）"
             onInput={e => updateDraft({ relayUrl: e.currentTarget.value })}
           />
         </label>
         <Hint>
-          跨网络填 <code>wss://relay.example.com</code>；<strong>局域网直连</strong>填内网地址即可，
-          如 <code>ws://192.168.5.20:8787</code>（只写 <code>192.168.5.20:8787</code> 会自动补上 ws://）。
-          内网直连与隧道接入的设备在同一份在线名单里，可以互相通信。
+          远程中继必须使用 <code>wss://</code>；只有 <code>localhost</code>、
+          <code>127.0.0.1</code>、<code>::1</code> 允许明文 <code>ws://</code>。
+          局域网或跨网络请给中继配置 TLS 反向代理（或 SSH 隧道）后填
+          <code>wss://</code> 地址。
         </Hint>
         {/^ws:\/\//i.test(state.config.relay.url) && (
           <div class="banner">
-            当前用 ws:// 明文连接：令牌与消息在链路上不加密，只建议在可信内网使用。
+            当前地址使用 ws://：仅本机回环地址允许，远程 ws:// 会被拒绝。
+            令牌与消息在明文链路上不加密。
           </div>
         )}
         {state.relays.length > 0 && (

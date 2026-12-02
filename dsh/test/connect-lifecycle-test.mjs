@@ -137,7 +137,7 @@ const post = async (path, body) => {
 
 try {
   // ── 1. 畸形地址必须被拒，且 Host 仍然活着 ──────────────────────────────
-  const bad = ['ws://a b', 'ws://127.0.0.1:87a7', 'wss://', 'ftp://relay.example.com', 'ws://relay.example.com/ws'];
+  const bad = ['ws://a b', 'ws://127.0.0.1:87a7', 'wss://', 'ftp://relay.example.com', 'ws://relay.example.com', 'ws://relay.example.com/ws'];
   for (const relayUrlBad of bad) {
     const saved = await post('/config', { relayUrl: relayUrlBad });
     assert.equal(saved.status, 400, `畸形地址应被拒绝：${relayUrlBad}`);
@@ -147,7 +147,7 @@ try {
   assert.equal((await getState()).status, 'offline', '被拒后应保持 offline');
   assert.ok((await getState()).configured === false, '未保存任何有效地址');
 
-  // 合法地址会被规范化成 origin（去掉末尾斜杠 / 补 ws://）
+  // 合法地址会被规范化成 origin（本机回环 http 归一为 ws://，远程未写协议默认 wss://）
   const ok = await post('/config', { relayUrl: `http://127.0.0.1:${relay.address().port}/` });
   assert.equal(ok.status, 200, '合法地址应保存成功');
   assert.equal(ok.body.config.relayUrl, relayUrl, '应规范化为 ws://host:port');
