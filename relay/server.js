@@ -9,8 +9,8 @@
  *   HOST                        监听地址，默认 0.0.0.0；置于反向代理 / 隧道之后建议 127.0.0.1
  *   TALK2COPILOT_TOKEN          预共享密码；设置后客户端必须带 Authorization: Bearer <token>
  *   TALK2COPILOT_ADMIN_TOKEN    管理令牌；客户端在握手头 x-admin-token 中携带，通过即获得管理权限
- *   TALK2COPILOT_MOBILE_TOKEN   手机专用令牌；x-client-kind: mobile 的连接必须在 x-mobile-token 携带它，
- *                               为空则手机端无法接入（4009）。用于把「人工终端」从中继自报变成签发身份
+ *   TALK2COPILOT_MESSAGES_DIR   房间消息日志目录（默认 STATE_DIRECTORY/messages）
+ *   TALK2COPILOT_FILES_DIR      房间共享文件目录（默认 STATE_DIRECTORY/files）
  *   TALK2COPILOT_BAN_FILE       封禁名单落盘路径；默认 systemd STATE_DIRECTORY 或脚本目录下的 bans.json
  *   TALK2COPILOT_ROOMS_FILE     房间 / 分类状态落盘路径；默认同目录下的 rooms.json
  *   TALK2COPILOT_MEMORY_FILE    房间共享记忆落盘路径；默认同目录下的 memory.json
@@ -26,23 +26,20 @@
  *       与中继 RELAY_VERSION 不一致即拒绝（4008）——中继与扩展必须同步升级。
  * 关闭码：4001 令牌不正确；4002 未声明 id；4003 id 为保留地址 server；4005 同 id 已被在线连接占用
  *       （不做顶替，旧连接失去心跳后由新连接接管）；4006 被管理员踢出；4007 被封禁；4008 版本门禁；
- *       4009 手机专用令牌缺失或不正确（含中继未配置该令牌）；1001 服务关闭；1011 心跳超时
- *       （先发关闭帧，2s 后强杀）。客户端据此细分提示并决定是否自动重连。
- * 房间（可见域）：房间列表（名称 / 分类 / 人数 / 是否有密码）对所有设备可见，凭密码加入；
- *       成员明细仅成员与管理员可见。设备只能"看到"（presence）并只能与同房间成员通信
- *       （转发前强制校验，管理令牌不豁免）；未加入任何房间的设备与所有人互相不可见。
- *       房间、分类、成员名单与禁止名单由中继管理员（管理令牌）统一维护：创建 / 改名 / 改密码 / 归类 /
- *       移出成员（进禁止名单）/ 解除禁止 / 解散；分类仅用于分组与排序，不承载任何权限。
- *       房间状态落盘到 rooms.json（systemd StateDirectory），重启保留；封禁名单落盘在 bans.json。
+ *       1001 服务关闭；1011 心跳超时（先发关闭帧，2s 后强杀）。客户端据此细分提示并决定是否自动重连。
+ * 房间（可见域 = 会话）：房间列表（名称 / 分类 / 人数 / 是否有密码）对所有设备可见，凭密码加入；
+ *       成员明细仅成员与管理员可见；管理员可读所有房间的消息与文件、可解散房间（解散即清除该房间全部数据）。
+ *       房间消息由中继持久化：中继分配 seq/ts、按 id 幂等、回 ack、向在线成员广播，离线成员上线后按游标同步。
+ *       消息正文里的 @ 不参与路由：客户端用 mentions 字段声明“被 @ 的人必须回复”；mentions 为空即通知类，不产生待回复。
  * 共享记忆（memory）：房间内成员共用的可编辑事实库，中继是**唯一权威存储与下发方**——权限、范围、
  *       乐观锁、词法检索与生命周期都在服务端完成；条目全员可编辑（带 revision 校验）。
  *       记忆严格按房间隔离：只能读写自己加入的房间，管理员也不例外（跨房间浏览只能走 admin 的 memory-* 管理操作）。
- *       任何变更由中继广播 memory-event 给该房间在线成员，客户端据此重新拉取——客户端不保存、不推断记忆数据。
  *       状态落盘到 memory.json，房间解散时级联删除。
- * 管理令牌：持有者可踢出 / 封禁 / 解封任意设备，并管理所有房间与分类。
- * 职责：按 to 字段路由消息；目标不在线时暂存（每目标最多 200 条）；
- *       按接收者定制 presence——客户端连上后向 to='server' 上报自己的档案，
- *       由中继统一维护并向可见成员下发，是档案的唯一权威来源。
+ * 共享文件（asset）：文件本体由中继托管，按房间隔离、content-addressed 存放；客户端分块上传/按需分块下载，
+ *       整体 sha256 校验；房间成员可列/取，上传者可取消共享；文件事件是通知，不产生待回复。
+ * 管理令牌：持有者可踢出 / 封禁 / 解封任意设备，并管理所有房间、分类、消息与文件。
+ * 职责：房间消息、待回复计数、已读游标、共享文件与在线档案都由中继维护；客户端只发请求与渲染缓存。
+ *       在线档案由客户端连上后向 to='server' 上报，中继统一维护并下发。
  * 同 id：已有在线连接时拒绝新连接（4005），不做顶替，避免多实例互相抢连接；
  *       但已失去心跳的残留连接（断电/断网遗留，TCP 半开）会被新连接接管。
  */
@@ -59,27 +56,27 @@ const LEVELS = { error: 0, warn: 1, info: 2, debug: 3 };
 const LOG_LEVEL = String(process.env.LOG_LEVEL || 'info').toLowerCase();
 
 /** 中继版本：必须与仓库 package.json 的 version 同步（发版时一起改；install.sh 会比对 /healthz 告警） */
-const RELAY_VERSION = process.env.TALK2COPILOT_RELAY_VERSION || '2026.10.30';
-/** 协议号：与扩展 src/protocol.ts 的 PROTOCOL_VERSION 对应，仅供探针展示 */
-// 协议 7：新增客户端类型（握手头 x-client-kind）——标注设备类型、拒绝对人工终端派发写任务，
-//        非扩展客户端改按协议号门禁（x-protocol），中继升级版本时手机端无需跟着发版
-// 协议 6：记忆严格按房间隔离，并新增 memory-event（中继在记忆变更后向房间成员下发通知）
-// 协议 5：新增信任授权通道（成员上报"我授权谁对我执行写操作"，中继下发"我被谁授权"）
-const PROTOCOL = 7;
+const RELAY_VERSION = process.env.TALK2COPILOT_RELAY_VERSION || '2026.11.12';
 /** 管理令牌：为空时管理功能整体不可用（不给任何人管理权限） */
 const ADMIN_TOKEN = process.env.TALK2COPILOT_ADMIN_TOKEN || '';
-/**
- * 手机专用令牌：手机端（x-client-kind: mobile）必须额外携带 x-mobile-token。
- * 未配置时手机接入整体关闭（这类设备按普通扩展处理会绕过人工终端语义，故直接拒绝）。
- * 目的是把「人工终端」从自报声明变成中继签发的身份，避免持普通令牌的客户端冒充手机
- * 获得默认写权限。
- */
-const MOBILE_TOKEN = process.env.TALK2COPILOT_MOBILE_TOKEN || '';
-/** 见过并校验通过的手机设备 id：转发写任务时按它拦截，覆盖离线目标（离线时 peers 里查不到） */
-const mobileIds = new Set();
-/** 手机设备集合落盘路径：重启后仍能拦住离线手机的写任务，否则会进队列并在重连时补投 */
-const MOBILE_FILE = process.env.TALK2COPILOT_MOBILE_FILE
-  || path.join(process.env.STATE_DIRECTORY || __dirname, 'mobile-ids.json');
+/** 状态根目录：systemd 单元通过 StateDirectory 提供可写目录 */
+const STATE_ROOT = process.env.STATE_DIRECTORY || __dirname;
+/** 房间消息日志目录：每个房间一个 JSONL，永久保留（房间解散时删除） */
+const MESSAGES_DIR = process.env.TALK2COPILOT_MESSAGES_DIR || path.join(STATE_ROOT, 'messages');
+/** 房间共享文件目录：按房间隔离，content-addressed 存放 */
+const FILES_DIR = process.env.TALK2COPILOT_FILES_DIR || path.join(STATE_ROOT, 'files');
+/** 资产元数据、已读游标与待回复快照 */
+const ASSETS_FILE = process.env.TALK2COPILOT_ASSETS_FILE || path.join(STATE_ROOT, 'assets.json');
+const CURSORS_FILE = process.env.TALK2COPILOT_CURSORS_FILE || path.join(STATE_ROOT, 'cursors.json');
+/** 每个房间一份待回复快照：记下被 @ 成员的回复义务（含“已因离开房间被清除”的状态） */
+const PENDING_DIR = process.env.TALK2COPILOT_PENDING_DIR || path.join(STATE_ROOT, 'pending');
+/** 单条消息正文上限与分页上限 */
+const MESSAGE_TEXT_MAX = 8000;
+const MESSAGE_PAGE_LIMIT = 200;
+/** 房间共享资产：单文件上限、分块大小、未完成上传的清理时限 */
+const ASSET_MAX_BYTES = 64 * 1024 * 1024;
+const ASSET_CHUNK_BYTES = 512 * 1024;
+const ASSET_UPLOAD_IDLE_MS = 24 * 60 * 60 * 1000;
 /** 封禁名单落盘路径：systemd 单元通过 StateDirectory 提供可写目录 */
 const BAN_FILE = process.env.TALK2COPILOT_BAN_FILE
   || path.join(process.env.STATE_DIRECTORY || __dirname, 'bans.json');
@@ -108,9 +105,6 @@ const MEMORY_HISTORY_MAX = 10;
 const MEMORY_HISTORY_BYTES = 8 * 1024;
 const MEMORY_WRITE_LIMIT = 30;    // 每设备每窗口写操作上限
 const MEMORY_WRITE_WINDOW_MS = 60 * 1000;
-/** 允许在设备之间转发的 kind（控制面 room/admin/room-event 与 error 只能由中继产生） */
-const FORWARDABLE = new Set(['hello', 'message', 'reply', 'offline',
-  'file-offer', 'file-chunk', 'file-ack', 'file-end', 'file-done']);
 
 /** 带时间戳与级别的日志，便于 journald / 日志收集端按级别过滤 */
 function log(level, message, extra) {
@@ -140,7 +134,6 @@ const PORT = parsePort(process.env.PORT) ?? parsePort(process.argv[2]) ?? 8787;
 /** 监听地址：置于反向代理 / 隧道之后时应设为 127.0.0.1，避免内网直接暴露 */
 const HOST = process.env.HOST || '0.0.0.0';
 const TOKEN = process.env.TALK2COPILOT_TOKEN || '';
-const OFFLINE_LIMIT = 200;
 /**
  * 心跳：每 30s ping 一次，连续 3 次（约 90s）没收到 pong 才判定对端失联。
  * 家宽 / 4G / 隧道抖动常常会让单次 pong 迟到十几秒，一次没回就踢会把正常连接误杀
@@ -154,13 +147,30 @@ const SHUTDOWN_GRACE_MS = 5000;
 
 /** @type {Map<string, import('ws').WebSocket>} */
 const peers = new Map();
-/** 在线档案目录：id → {id, role, scope}，客户端连上后经 to='server' 上报，中继是档案的权威来源 */
-/** @type {Map<string, {id: string, role: string, scope: string}>} */
+/** 在线档案目录：id → {id, role, scope, kind, availability}，中继是档案的权威来源 */
+/** @type {Map<string, {id: string, role: string, scope: string, kind: string, availability: string}>} */
 const profiles = new Map();
 /** 写授权：grantor → 被授权的同事集合（内存态；设备离线即收回，中继重启清空） */
 const trustGrants = new Map();
-/** @type {Map<string, object[]>} */
-const offline = new Map();
+/**
+ * 房间消息日志（中继是唯一权威）：
+ * roomId → { messages: [], byId: Map, pending: Map<messageId, Set<memberId>>,
+ *            repliesByTarget: Map<targetId, Map<memberId, messageId>> }
+ * messages 按 seq 升序；pending 只记录还没回复的被 @ 成员。
+ * @type {Map<string, {messages: object[], byId: Map<string, object>,
+ *   pending: Map<string, Set<string>>, repliesByTarget: Map<string, Map<string, string>>}>}
+ */
+const roomLogs = new Map();
+/** 已读游标：`deviceId\0roomId` → lastReadSeq */
+const readCursors = new Map();
+/** 共享资产：assetId → metadata；roomAssets 维护房间 → assetId 集合 */
+/** @type {Map<string, object>} */
+const assets = new Map();
+/** @type {Map<string, Set<string>>} */
+const roomAssets = new Map();
+/** 未完成的上传：uploadId → 上传状态（内存态，进程重启后从头来） */
+const uploads = new Map();
+let assetSeq = 0;
 /**
  * 房间表（可见域）：房间 id 稳定，随房间状态落盘。
  * @type {Map<string, {id: string, name: string, categoryId: string, createdBy: string,
@@ -243,11 +253,11 @@ function lanAddresses() {
   return out;
 }
 
-/** 离线暂存的消息总数（健康检查用；不暴露任何 id） */
-function queuedCount() {
+/** 全中继消息总数（健康检查用；不暴露任何 id） */
+function messageCount() {
   let total = 0;
-  for (const list of offline.values()) {
-    total += list.length;
+  for (const log of roomLogs.values()) {
+    total += log.messages.length;
   }
   return total;
 }
@@ -271,10 +281,10 @@ function normalizeVersion(value) {
 }
 
 /**
- * 客户端类型（握手头 x-client-kind）：未知/缺省一律按 extension 处理，
- * 这样旧客户端与拼错头的客户端仍走版本号门禁，不会被意外放宽。
+ * 客户端类型（握手头 x-client-kind）：未知/缺省一律按 extension 处理。
+ * 手机端支持已移除，当前只接受 extension / dsh。
  */
-const CLIENT_KINDS = new Set(['extension', 'dsh', 'mobile']);
+const CLIENT_KINDS = new Set(['extension', 'dsh']);
 function normalizeClientKind(value) {
   const kind = String(value || '').trim().toLowerCase();
   return CLIENT_KINDS.has(kind) ? kind : 'extension';
@@ -301,35 +311,6 @@ function saveBans() {
     fs.writeFileSync(BAN_FILE, `${JSON.stringify([...banned], null, 2)}\n`);
   } catch (err) {
     log('warn', '封禁名单写入失败（本次仅内存生效，重启会丢失）', { file: BAN_FILE, error: err.message });
-  }
-}
-
-/** 载入手机设备集合（重启后离线手机的写任务仍能被拦截） */
-function loadMobileIds() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(MOBILE_FILE, 'utf8'));
-    if (Array.isArray(raw)) {
-      for (const id of raw) {
-        if (typeof id === 'string' && id) {
-          mobileIds.add(id);
-        }
-      }
-    }
-    log('info', '已载入手机设备集合', { count: mobileIds.size, file: MOBILE_FILE });
-  } catch {
-    // 文件不存在：首次启动的正常路径
-  }
-}
-
-function saveMobileIds() {
-  try {
-    const tmp = `${MOBILE_FILE}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify([...mobileIds], null, 2)}\n`);
-    fs.renameSync(tmp, MOBILE_FILE);
-  } catch (err) {
-    log('warn', '手机设备集合写入失败（本次仅内存生效，重启后离线手机的写任务可能被补投）', {
-      file: MOBILE_FILE, error: err.message,
-    });
   }
 }
 
@@ -363,8 +344,10 @@ function saveState() {
     const tmp = `${ROOMS_FILE}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(tmp, ROOMS_FILE);
+    return true;
   } catch (err) {
     log('warn', '房间状态写入失败（本次仅内存生效，重启会丢失）', { file: ROOMS_FILE, error: err.message });
+    return false;
   }
 }
 
@@ -420,6 +403,866 @@ function loadState() {
     }
   }
   log('info', '已载入房间状态', { rooms: rooms.size, categories: categories.length, file: ROOMS_FILE });
+}
+
+// ---------------------------------------------------------------------------
+// 房间消息：中继是唯一权威（定序 / 幂等 / 待回复 / 已读 / 永久保留）
+// ---------------------------------------------------------------------------
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function newServerMessageId(prefix = 'm') {
+  return `${prefix}${Date.now().toString(36)}${(++seq).toString(36)}${crypto.randomBytes(2).toString('hex')}`;
+}
+
+function messageLogPath(roomId) {
+  return path.join(MESSAGES_DIR, `${roomId}.jsonl`);
+}
+
+function roomLog(roomId) {
+  let log = roomLogs.get(roomId);
+  if (!log) {
+    log = { messages: [], byId: new Map(), pending: new Map(), repliesByTarget: new Map() };
+    roomLogs.set(roomId, log);
+  }
+  return log;
+}
+
+function pendingPath(roomId) {
+  return path.join(PENDING_DIR, `${roomId}.json`);
+}
+
+/**
+ * 持久化房间的待回复快照。
+ * 之所以不能只靠消息日志 + 当前成员重建：成员离开时其回复义务已被清除，
+ * 之后又重新加入（或中继重启）时，重建会把已经免除的义务又加回来。
+ */
+function savePendingState(roomId) {
+  const logData = roomLogs.get(roomId);
+  if (!logData) {
+    return false;
+  }
+  const pending = {};
+  for (const [messageId, members] of logData.pending) {
+    pending[messageId] = [...members];
+  }
+  try {
+    ensureDir(PENDING_DIR);
+    const tmp = `${pendingPath(roomId)}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, pending }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, pendingPath(roomId));
+    return true;
+  } catch (err) {
+    log('warn', '待回复快照写入失败（重启后可能按成员关系重建）', { roomId, error: err.message });
+    return false;
+  }
+}
+
+function loadPendingState(roomId) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(pendingPath(roomId), 'utf8'));
+    const pending = new Map();
+    const source = raw && typeof raw.pending === 'object' && raw.pending ? raw.pending : {};
+    for (const [messageId, members] of Object.entries(source)) {
+      if (typeof messageId !== 'string' || !Array.isArray(members)) {
+        continue;
+      }
+      const set = new Set(members.filter(member => typeof member === 'string' && member));
+      if (set.size > 0) {
+        pending.set(messageId, set);
+      }
+    }
+    return pending;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      log('warn', '待回复快照无法解析，按消息与成员关系重建', { roomId, error: err.message });
+    }
+    return null;
+  }
+}
+
+function deletePendingState(roomId) {
+  try {
+    fs.rmSync(pendingPath(roomId), { force: true });
+  } catch (err) {
+    log('warn', '删除待回复快照失败', { roomId, error: err.message });
+  }
+}
+
+/** 对外消息（去掉内部字段，字段名与 src/protocol.ts 的 RoomMessage 对齐） */
+function publicMessage(record) {
+  if (!record) {
+    return undefined;
+  }
+  return {
+    id: record.id,
+    roomId: record.roomId,
+    seq: record.seq,
+    ts: record.ts,
+    from: record.from,
+    text: record.text,
+    ...(record.snippet ? { snippet: record.snippet } : {}),
+    ...(record.snippetLanguage ? { snippetLanguage: record.snippetLanguage } : {}),
+    ...(record.intent ? { intent: record.intent } : {}),
+    ...(record.mentions && record.mentions.length ? { mentions: [...record.mentions] } : {}),
+    ...(record.replyTo ? { replyTo: record.replyTo } : {}),
+    ...(record.assetRefs && record.assetRefs.length ? { assetRefs: [...record.assetRefs] } : {}),
+    kind: record.kind,
+  };
+}
+
+/**
+ * 追加一条房间消息：分配 seq / ts、落盘、维护待回复与回复索引。
+ * mentions 非空 = 被 @ 的成员各产生一条待回复；空 = 通知类。
+ * replyTo 的回复只清除"回复者自己"的待回复，不继承原消息的 @。
+ */
+function appendMessageRecord(room, input, from) {
+  const logData = roomLog(room.id);
+  const seqNo = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq + 1 : 1;
+  const record = {
+    id: String(input.id),
+    roomId: room.id,
+    seq: seqNo,
+    ts: Date.now(),
+    from,
+    text: typeof input.text === 'string' ? input.text.slice(0, MESSAGE_TEXT_MAX) : '',
+    ...(typeof input.snippet === 'string' && input.snippet
+      ? { snippet: input.snippet.slice(0, MESSAGE_TEXT_MAX) }
+      : {}),
+    ...(typeof input.snippetLanguage === 'string' && input.snippetLanguage
+      ? { snippetLanguage: input.snippetLanguage.slice(0, 40) }
+      : {}),
+    ...(input.intent === 'task' ? { intent: 'task' } : {}),
+    mentions: Array.isArray(input.mentions)
+      ? [...new Set(input.mentions.filter(x => typeof x === 'string' && x))]
+      : [],
+    ...(typeof input.replyTo === 'string' && input.replyTo ? { replyTo: input.replyTo } : {}),
+    assetRefs: Array.isArray(input.assetRefs) ? input.assetRefs.filter(x => typeof x === 'string' && x) : [],
+    kind: input.kind === 'asset-share' || input.kind === 'asset-revoke' || input.kind === 'system'
+      ? input.kind
+      : 'message',
+  };
+  // 先落盘再进内存：写失败时绝不 ack / 广播一条重启后会消失的消息
+  try {
+    ensureDir(MESSAGES_DIR);
+    fs.appendFileSync(messageLogPath(room.id), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  } catch (err) {
+    throw new Error(`消息日志写入失败：${err.message}`);
+  }
+  logData.messages.push(record);
+  logData.byId.set(record.id, record);
+  if (record.mentions.length > 0) {
+    logData.pending.set(record.id, new Set(record.mentions));
+  }
+  if (record.replyTo) {
+    const target = logData.pending.get(record.replyTo);
+    if (target) {
+      target.delete(from);
+      if (target.size === 0) {
+        logData.pending.delete(record.replyTo);
+      }
+    }
+    let byMember = logData.repliesByTarget.get(record.replyTo);
+    if (!byMember) {
+      byMember = new Map();
+      logData.repliesByTarget.set(record.replyTo, byMember);
+    }
+    if (!byMember.has(from)) {
+      byMember.set(from, record.id);
+    }
+  }
+  savePendingState(room.id);
+  return record;
+}
+
+/** 单条消息的权威状态：待回复成员与已收到的回复 */
+function messageInfo(room, record) {
+  const log = roomLog(room.id);
+  const pending = log.pending.get(record.id);
+  const replies = [];
+  const byMember = log.repliesByTarget.get(record.id);
+  if (byMember) {
+    for (const messageId of byMember.values()) {
+      const reply = log.byId.get(messageId);
+      if (reply) {
+        replies.push(publicMessage(reply));
+      }
+    }
+  }
+  replies.sort((a, b) => a.seq - b.seq);
+  return {
+    message: publicMessage(record),
+    pendingMembers: pending ? [...pending] : [],
+    replies,
+  };
+}
+
+function readCursorOf(deviceId, roomId) {
+  return readCursors.get(`${deviceId}\0${roomId}`) || 0;
+}
+
+/**
+ * 未读计数缓存：房间永久保留历史，不能每来一条消息就从头扫一遍。
+ * 以 (viewer, readSeq, uptoSeq) 为界增量累加；读游标变化或消息被清空时重算。
+ */
+const unreadCache = new Map();
+
+function clearUnreadCache(roomId) {
+  for (const key of [...unreadCache.keys()]) {
+    if (key.endsWith(`\0${roomId}`)) {
+      unreadCache.delete(key);
+    }
+  }
+}
+
+/** 二分查找第一条 seq > afterSeq 的消息下标（messages 按 seq 升序） */
+function firstMessageAfterSeq(messages, afterSeq) {
+  let lo = 0;
+  let hi = messages.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (messages[mid].seq <= afterSeq) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+/** 二分查找第一条 seq >= beforeSeq 的消息下标 */
+function firstMessageAtOrAfterSeq(messages, beforeSeq) {
+  let lo = 0;
+  let hi = messages.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (messages[mid].seq < beforeSeq) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function countUnread(room, viewerId) {
+  const log = roomLog(room.id);
+  const cursor = readCursorOf(viewerId, room.id);
+  const lastSeq = log.messages.length > 0 ? log.messages[log.messages.length - 1].seq : 0;
+  const key = `${viewerId}\0${room.id}`;
+  const cached = unreadCache.get(key);
+  if (cached && cached.cursor === cursor && cached.uptoSeq <= lastSeq) {
+    let count = cached.count;
+    const start = firstMessageAfterSeq(log.messages, cached.uptoSeq);
+    for (let i = start; i < log.messages.length; i += 1) {
+      if (log.messages[i].from !== viewerId) {
+        count += 1;
+      }
+    }
+    unreadCache.set(key, { cursor, uptoSeq: lastSeq, count });
+    return count;
+  }
+  let count = 0;
+  for (let i = firstMessageAfterSeq(log.messages, cursor); i < log.messages.length; i += 1) {
+    if (log.messages[i].from !== viewerId) {
+      count += 1;
+    }
+  }
+  unreadCache.set(key, { cursor, uptoSeq: lastSeq, count });
+  return count;
+}
+
+function countMustReply(room, viewerId) {
+  const log = roomLog(room.id);
+  let count = 0;
+  for (const pending of log.pending.values()) {
+    if (pending.has(viewerId)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function countAwaiting(room, viewerId) {
+  const log = roomLog(room.id);
+  let count = 0;
+  for (const [messageId, pending] of log.pending) {
+    const msg = log.byId.get(messageId);
+    if (msg && msg.from === viewerId && pending.size > 0) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function lastMessageOf(room) {
+  const log = roomLog(room.id);
+  const last = log.messages[log.messages.length - 1];
+  if (!last) {
+    return undefined;
+  }
+  return {
+    id: last.id,
+    seq: last.seq,
+    from: last.from,
+    ts: last.ts,
+    kind: last.kind,
+    text: (last.text || '').slice(0, 80),
+  };
+}
+
+/** 载入消息日志；房间已不存在（解散残留）的文件不载入 */
+function loadMessages() {
+  ensureDir(MESSAGES_DIR);
+  let files = [];
+  try {
+    files = fs.readdirSync(MESSAGES_DIR).filter(name => name.endsWith('.jsonl'));
+  } catch (err) {
+    log('warn', '无法读取消息目录，从空日志开始', { dir: MESSAGES_DIR, error: err.message });
+    return;
+  }
+  let total = 0;
+  for (const name of files) {
+    const roomId = name.slice(0, -'.jsonl'.length);
+    const room = rooms.get(roomId);
+    if (!room) {
+      continue;
+    }
+    const logData = roomLog(roomId);
+    let text = '';
+    try {
+      text = fs.readFileSync(path.join(MESSAGES_DIR, name), 'utf8');
+    } catch (err) {
+      log('warn', '读取房间消息失败，跳过', { roomId, error: err.message });
+      continue;
+    }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) {
+        continue;
+      }
+      let raw;
+      try {
+        raw = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!raw || typeof raw.id !== 'string' || !raw.id || logData.byId.has(raw.id)) {
+        continue;
+      }
+      const record = {
+        id: raw.id,
+        roomId,
+        seq: Number.isInteger(raw.seq) ? raw.seq : logData.messages.length + 1,
+        ts: Number(raw.ts) || Date.now(),
+        from: typeof raw.from === 'string' ? raw.from : '',
+        text: typeof raw.text === 'string' ? raw.text : '',
+        ...(typeof raw.snippet === 'string' && raw.snippet ? { snippet: raw.snippet } : {}),
+        ...(typeof raw.snippetLanguage === 'string' && raw.snippetLanguage
+          ? { snippetLanguage: raw.snippetLanguage }
+          : {}),
+        ...(raw.intent === 'task' ? { intent: 'task' } : {}),
+        mentions: Array.isArray(raw.mentions) ? raw.mentions.filter(x => typeof x === 'string' && x) : [],
+        ...(typeof raw.replyTo === 'string' && raw.replyTo ? { replyTo: raw.replyTo } : {}),
+        assetRefs: Array.isArray(raw.assetRefs) ? raw.assetRefs.filter(x => typeof x === 'string' && x) : [],
+        kind: raw.kind === 'asset-share' || raw.kind === 'asset-revoke' || raw.kind === 'system'
+          ? raw.kind
+          : 'message',
+      };
+      logData.messages.push(record);
+      logData.byId.set(record.id, record);
+      total += 1;
+    }
+    logData.messages.sort((a, b) => a.seq - b.seq);
+
+    // 待回复状态优先使用 sidecar：成员离开/被移出时清除的义务不能靠“当前成员”重建回来。
+    // 若 sidecar 比消息日志旧（上次写入失败），回退到按消息 + 成员重建。
+    let pendingMtime = 0;
+    let logMtime = 0;
+    try {
+      pendingMtime = fs.statSync(pendingPath(roomId)).mtimeMs;
+    } catch {
+      // 首次启动/旧数据：没有 sidecar
+    }
+    try {
+      logMtime = fs.statSync(path.join(MESSAGES_DIR, name)).mtimeMs;
+    } catch {
+      // 忽略：没有日志文件时按空前缀处理
+    }
+    const persisted = pendingMtime > 0 && pendingMtime >= logMtime ? loadPendingState(roomId) : null;
+
+    if (persisted !== null) {
+      for (const messageId of [...persisted.keys()]) {
+        if (!logData.byId.has(messageId)) {
+          persisted.delete(messageId);
+        }
+      }
+      logData.pending = persisted;
+    } else {
+      for (const record of logData.messages) {
+        if (record.mentions.length === 0) {
+          continue;
+        }
+        const pending = new Set(record.mentions.filter(member => room.members.has(member)));
+        if (pending.size > 0) {
+          logData.pending.set(record.id, pending);
+        }
+      }
+    }
+
+    // 回复索引总是从日志重建；待回复的清除只由 sidecar 或下面的回退逻辑负责
+    for (const record of logData.messages) {
+      if (!record.replyTo) {
+        continue;
+      }
+      if (persisted === null) {
+        const pending = logData.pending.get(record.replyTo);
+        if (pending) {
+          pending.delete(record.from);
+          if (pending.size === 0) {
+            logData.pending.delete(record.replyTo);
+          }
+        }
+      }
+      let byMember = logData.repliesByTarget.get(record.replyTo);
+      if (!byMember) {
+        byMember = new Map();
+        logData.repliesByTarget.set(record.replyTo, byMember);
+      }
+      if (!byMember.has(record.from)) {
+        byMember.set(record.from, record.id);
+      }
+    }
+    if (persisted === null) {
+      savePendingState(roomId);
+    }
+  }
+  log('info', '已载入房间消息日志', { rooms: roomLogs.size, messages: total, dir: MESSAGES_DIR });
+}
+
+/** 成员退出/被移出房间：其未回复的 @ 不再阻塞发送方 */
+function removeMemberFromPending(roomId, memberId) {
+  const log = roomLogs.get(roomId);
+  if (!log) {
+    return;
+  }
+  for (const [messageId, pending] of [...log.pending.entries()]) {
+    if (pending.delete(memberId) && pending.size === 0) {
+      log.pending.delete(messageId);
+    }
+  }
+  savePendingState(roomId);
+}
+
+/** 向房间在线成员广播一条消息（信封 kind 恒为 message，业务类型放 messageKind） */
+function broadcastRoomMessage(room, record) {
+  const text = JSON.stringify({
+    ...publicMessage(record),
+    v: RELAY_VERSION,
+    kind: 'message',
+    to: 'room',
+    messageKind: record.kind,
+  });
+  for (const member of room.members) {
+    const ws = peers.get(member);
+    if (ws && ws.readyState === ws.OPEN) {
+      ws.send(text);
+    }
+  }
+}
+
+function sendAck(ws, req, fields) {
+  send(ws, {
+    v: RELAY_VERSION,
+    kind: 'ack',
+    id: `ack-${++seq}`,
+    from: 'server',
+    to: req.from,
+    ts: Date.now(),
+    refId: req.id,
+    ok: true,
+    ...fields,
+  });
+}
+
+function rejectEnvelope(ws, req, error) {
+  send(ws, {
+    v: RELAY_VERSION,
+    kind: 'error',
+    id: `err-${++seq}`,
+    from: 'server',
+    to: req.from,
+    ts: Date.now(),
+    refId: typeof req.id === 'string' ? req.id : '',
+    error,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 房间共享资产：文件本体在中继（按房间隔离、content-addressed、永久保留）
+// ---------------------------------------------------------------------------
+
+function newAssetId() {
+  return `a${Date.now().toString(36)}${(++assetSeq).toString(36)}${crypto.randomBytes(2).toString('hex')}`;
+}
+
+function assetBlobPath(roomId, sha256) {
+  return path.join(FILES_DIR, roomId, sha256);
+}
+
+function assetPublic(asset) {
+  return {
+    assetId: asset.assetId,
+    roomId: asset.roomId,
+    name: asset.name,
+    size: asset.size,
+    sha256: asset.sha256,
+    owner: asset.owner,
+    createdAt: asset.createdAt,
+    ...(asset.messageId ? { messageId: asset.messageId } : {}),
+    ...(asset.revoked ? { revoked: { ...asset.revoked } } : {}),
+  };
+}
+
+function saveAssets() {
+  try {
+    ensureDir(path.dirname(ASSETS_FILE));
+    const tmp = `${ASSETS_FILE}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({
+      version: 1,
+      assets: [...assets.values()].map(assetPublic),
+    }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, ASSETS_FILE);
+  } catch (err) {
+    log('error', '资产元数据写入失败', { file: ASSETS_FILE, error: err.message });
+    throw new Error(`资产元数据写入失败：${err.message}`);
+  }
+}
+
+function loadAssets() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(ASSETS_FILE, 'utf8'));
+    for (const asset of Array.isArray(raw?.assets) ? raw.assets : []) {
+      if (typeof asset?.assetId !== 'string' || !asset.assetId) {
+        continue;
+      }
+      const rec = {
+        assetId: asset.assetId,
+        roomId: String(asset.roomId || ''),
+        name: String(asset.name || '').slice(0, 200),
+        size: Number(asset.size) || 0,
+        sha256: String(asset.sha256 || ''),
+        owner: String(asset.owner || ''),
+        createdAt: Number(asset.createdAt) || Date.now(),
+        ...(typeof asset.messageId === 'string' && asset.messageId ? { messageId: asset.messageId } : {}),
+        ...(asset.revoked && typeof asset.revoked === 'object'
+          ? { revoked: { by: String(asset.revoked.by || ''), at: Number(asset.revoked.at) || Date.now() } }
+          : {}),
+      };
+      if (!rec.roomId) {
+        continue;
+      }
+      assets.set(rec.assetId, rec);
+      let set = roomAssets.get(rec.roomId);
+      if (!set) {
+        set = new Set();
+        roomAssets.set(rec.roomId, set);
+      }
+      set.add(rec.assetId);
+    }
+    log('info', '已载入房间资产元数据', { assets: assets.size, file: ASSETS_FILE });
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      log('warn', '资产元数据无法解析，从空状态开始', { file: ASSETS_FILE, error: err.message });
+    }
+  }
+}
+
+function saveCursors() {
+  try {
+    ensureDir(path.dirname(CURSORS_FILE));
+    const rows = [...readCursors.entries()].map(([key, seqNo]) => {
+      const idx = key.indexOf('\0');
+      return { deviceId: key.slice(0, idx), roomId: key.slice(idx + 1), seq: seqNo };
+    });
+    const tmp = `${CURSORS_FILE}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, cursors: rows }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, CURSORS_FILE);
+  } catch (err) {
+    log('error', '已读游标写入失败', { file: CURSORS_FILE, error: err.message });
+    throw new Error(`已读游标写入失败：${err.message}`);
+  }
+}
+
+function loadCursors() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CURSORS_FILE, 'utf8'));
+    for (const row of Array.isArray(raw?.cursors) ? raw.cursors : []) {
+      if (typeof row?.deviceId !== 'string' || typeof row?.roomId !== 'string') {
+        continue;
+      }
+      readCursors.set(`${row.deviceId}\0${row.roomId}`, Number(row.seq) || 0);
+    }
+    log('info', '已载入已读游标', { count: readCursors.size, file: CURSORS_FILE });
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      log('warn', '已读游标无法解析，从空状态开始', { file: CURSORS_FILE, error: err.message });
+    }
+  }
+}
+
+function listAssets(roomId, includeRevoked = false) {
+  const set = roomAssets.get(roomId);
+  if (!set) {
+    return [];
+  }
+  const out = [];
+  for (const assetId of set) {
+    const asset = assets.get(assetId);
+    if (!asset) {
+      continue;
+    }
+    if (!includeRevoked && asset.revoked) {
+      continue;
+    }
+    out.push(assetPublic(asset));
+  }
+  return out.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+function createAsset(room, owner, meta, messageId, note) {
+  const recordId = typeof messageId === 'string' && messageId ? messageId : newServerMessageId('as');
+  const asset = {
+    assetId: newAssetId(),
+    roomId: room.id,
+    name: String(meta.name || 'file').slice(0, 200),
+    size: Number(meta.size) || 0,
+    sha256: String(meta.sha256 || ''),
+    owner,
+    createdAt: Date.now(),
+    messageId: recordId,
+  };
+  assets.set(asset.assetId, asset);
+  let set = roomAssets.get(room.id);
+  if (!set) {
+    set = new Set();
+    roomAssets.set(room.id, set);
+  }
+  set.add(asset.assetId);
+  // 先保存资产元数据，再写共享事件：避免重启后出现“事件引用一个不存在的资产”
+  try {
+    saveAssets();
+  } catch (err) {
+    assets.delete(asset.assetId);
+    roomAssets.get(room.id)?.delete(asset.assetId);
+    throw err;
+  }
+  let record;
+  try {
+    record = appendMessageRecord(room, {
+      id: recordId,
+      text: typeof note === 'string' ? note : '',
+      assetRefs: [asset.assetId],
+      kind: 'asset-share',
+    }, owner);
+  } catch (err) {
+    assets.delete(asset.assetId);
+    roomAssets.get(room.id)?.delete(asset.assetId);
+    try {
+      saveAssets();
+    } catch {
+      // 回滚元数据也失败：保留日志，后续由管理员清理
+    }
+    throw err;
+  }
+  broadcastRoomMessage(room, record);
+  return { asset, record };
+}
+
+function deleteAsset(asset, by) {
+  if (!asset || asset.revoked) {
+    return false;
+  }
+  const previous = asset.revoked;
+  asset.revoked = { by, at: Date.now() };
+  // 元数据先落盘；写失败则不报告“取消共享成功”
+  try {
+    saveAssets();
+  } catch (err) {
+    if (previous) {
+      asset.revoked = previous;
+    } else {
+      delete asset.revoked;
+    }
+    throw err;
+  }
+  const room = rooms.get(asset.roomId);
+  if (room) {
+    try {
+      const record = appendMessageRecord(room, {
+        id: newServerMessageId('ar'),
+        text: asset.name,
+        assetRefs: [asset.assetId],
+        kind: 'asset-revoke',
+      }, by);
+      broadcastRoomMessage(room, record);
+    } catch (err) {
+      log('warn', '取消共享已生效，但时间线事件写入失败', { assetId: asset.assetId, error: err.message });
+    }
+  }
+  // 同房间没有其它未撤销资产引用同一 blob 时删除文件本体
+  const stillUsed = [...(roomAssets.get(asset.roomId) || [])].some(assetId => {
+    const other = assets.get(assetId);
+    return other && other.assetId !== asset.assetId && !other.revoked && other.sha256 === asset.sha256;
+  });
+  if (!stillUsed) {
+    try {
+      fs.rmSync(assetBlobPath(asset.roomId, asset.sha256), { force: true });
+    } catch (err) {
+      log('warn', '删除资产文件失败', { assetId: asset.assetId, error: err.message });
+    }
+  }
+  return true;
+}
+
+/** 管理员彻底清理资产：删除元数据与文件本体，并留下一条取消共享事件 */
+function purgeAsset(asset, by) {
+  if (!asset) {
+    return false;
+  }
+  const room = rooms.get(asset.roomId);
+  const snapshot = { ...asset };
+  assets.delete(asset.assetId);
+  roomAssets.get(asset.roomId)?.delete(asset.assetId);
+  try {
+    saveAssets();
+  } catch (err) {
+    assets.set(snapshot.assetId, snapshot);
+    let set = roomAssets.get(snapshot.roomId);
+    if (!set) {
+      set = new Set();
+      roomAssets.set(snapshot.roomId, set);
+    }
+    set.add(snapshot.assetId);
+    throw err;
+  }
+  const stillUsed = [...(roomAssets.get(snapshot.roomId) || [])].some(assetId => {
+    const other = assets.get(assetId);
+    return other && other.assetId !== snapshot.assetId && !other.revoked && other.sha256 === snapshot.sha256;
+  });
+  if (!stillUsed) {
+    try {
+      fs.rmSync(assetBlobPath(snapshot.roomId, snapshot.sha256), { force: true });
+    } catch (err) {
+      log('warn', '清理资产文件失败', { assetId: snapshot.assetId, error: err.message });
+    }
+  }
+  if (room) {
+    try {
+      const record = appendMessageRecord(room, {
+        id: newServerMessageId('ar'),
+        text: snapshot.name,
+        assetRefs: [snapshot.assetId],
+        kind: 'asset-revoke',
+      }, by);
+      broadcastRoomMessage(room, record);
+    } catch (err) {
+      log('warn', '资产已清理，但时间线事件写入失败', { assetId: snapshot.assetId, error: err.message });
+    }
+  }
+  return true;
+}
+
+/** 房间解散 / 管理员清理：删除消息日志、资产与游标 */
+function purgeRoomData(roomId) {
+  const roomLogData = roomLogs.get(roomId);
+  const messages = roomLogData ? roomLogData.messages.length : 0;
+  try {
+    fs.rmSync(messageLogPath(roomId), { force: true });
+  } catch (err) {
+    throw new Error(`删除消息日志失败：${err.message}`);
+  }
+  roomLogs.delete(roomId);
+  clearUnreadCache(roomId);
+  deletePendingState(roomId);
+  const assetIds = [...(roomAssets.get(roomId) || [])];
+  const errors = [];
+  for (const assetId of assetIds) {
+    const asset = assets.get(assetId);
+    if (!asset) {
+      continue;
+    }
+    try {
+      fs.rmSync(assetBlobPath(roomId, asset.sha256), { force: true });
+    } catch (err) {
+      errors.push(`资产 ${assetId}：${err.message}`);
+    }
+    assets.delete(assetId);
+  }
+  roomAssets.delete(roomId);
+  try {
+    fs.rmSync(path.join(FILES_DIR, roomId), { recursive: true, force: true });
+  } catch (err) {
+    errors.push(`资产目录：${err.message}`);
+  }
+  for (const key of [...readCursors.keys()]) {
+    if (key.endsWith(`\0${roomId}`)) {
+      readCursors.delete(key);
+    }
+  }
+  saveAssets();
+  saveCursors();
+  if (errors.length > 0) {
+    throw new Error(`房间数据已从状态中删除，但部分文件清理失败：${errors.join('；')}`);
+  }
+  return { messages, assets: assetIds.length };
+}
+
+/** 只清空某个房间的消息日志（保留资产与房间本身），并重置该房间的已读游标 */
+function purgeRoomMessagesOnly(roomId) {
+  const roomLogData = roomLogs.get(roomId);
+  const count = roomLogData ? roomLogData.messages.length : 0;
+  try {
+    fs.rmSync(messageLogPath(roomId), { force: true });
+  } catch (err) {
+    throw new Error(`删除消息日志失败：${err.message}`);
+  }
+  roomLogs.delete(roomId);
+  clearUnreadCache(roomId);
+  deletePendingState(roomId);
+  for (const key of [...readCursors.keys()]) {
+    if (key.endsWith(`\0${roomId}`)) {
+      readCursors.delete(key);
+    }
+  }
+  saveCursors();
+  return count;
+}
+
+/** 通知房间成员：该房间消息已被清空，客户端应丢弃本地缓存并重置同步游标 */
+function broadcastRoomPurge(roomId) {
+  const room = rooms.get(roomId);
+  if (!room) {
+    return;
+  }
+  const payload = {
+    v: RELAY_VERSION,
+    kind: 'room',
+    id: `purge-${++seq}`,
+    from: 'server',
+    to: '*',
+    ts: Date.now(),
+    op: 'purged',
+    payload: { roomId },
+  };
+  const text = JSON.stringify(payload);
+  for (const member of room.members) {
+    const ws = peers.get(member);
+    if (ws && ws.readyState === ws.OPEN) {
+      ws.send(text);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -838,6 +1681,7 @@ function shareRoom(a, b) {
  */
 function roomSummary(room, viewerId, isAdmin) {
   const mine = room.members.has(viewerId);
+  const logData = roomLog(room.id);
   return {
     id: room.id,
     name: room.name,
@@ -856,6 +1700,17 @@ function roomSummary(room, viewerId, isAdmin) {
     ...(isAdmin ? { blocked: [...room.blocked] } : {}),
     // 设备级封禁（中继层）的成员：让管理员知道"人不见了/连不上"是中继封禁，需管理员解封
     ...(isAdmin ? { bannedMembers: [...room.members].filter(member => banned.has(member)) } : {}),
+    // 中继权威计数：客户端不再自己算未读/待回复
+    ...(mine ? {
+      unread: countUnread(room, viewerId),
+      mustReply: countMustReply(room, viewerId),
+      awaiting: countAwaiting(room, viewerId),
+      /** 本设备在该房间的已读游标：客户端用它区分“未读”与“未同步” */
+      readSeq: readCursorOf(viewerId, room.id),
+    } : {}),
+    messageCount: logData.messages.length,
+    assetCount: listAssets(room.id).length,
+    ...(logData.messages.length > 0 ? { lastMessage: lastMessageOf(room) } : {}),
   };
 }
 
@@ -961,6 +1816,470 @@ function broadcastTrustState() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 房间消息与资产的消息处理
+// ---------------------------------------------------------------------------
+
+/**
+ * 客户端发送房间消息：中继校验成员身份 / @ 目标 / 写任务唯一执行者，
+ * 分配 seq 与 ts、落盘、回 ack，再广播给房间在线成员。
+ * mentions 为空 = 通知；非空 = 这些成员必须回复。
+ */
+function handleRoomMessage(ws, id, env) {
+  const roomId = typeof env.roomId === 'string' ? env.roomId : '';
+  const room = rooms.get(roomId);
+  if (!room) {
+    rejectEnvelope(ws, env, '房间不存在或已被解散');
+    return;
+  }
+  if (!room.members.has(id)) {
+    rejectEnvelope(ws, env, '你不在该房间中，无法发送消息');
+    return;
+  }
+  const messageId = typeof env.id === 'string' ? env.id : '';
+  if (!messageId) {
+    rejectEnvelope(ws, env, '消息缺少 id');
+    return;
+  }
+  const logData = roomLog(room.id);
+  const existing = logData.byId.get(messageId);
+  if (existing) {
+    if (existing.from === id) {
+      // 幂等重试：返回原来的 seq，不重复广播
+      sendAck(ws, env, { roomId: room.id, seq: existing.seq, ts: existing.ts, deliveredTo: [], offlineMembers: [] });
+    } else {
+      rejectEnvelope(ws, env, '消息 id 已被其他成员使用');
+    }
+    return;
+  }
+  const mentions = Array.isArray(env.mentions)
+    ? [...new Set(env.mentions.filter(x => typeof x === 'string' && x))]
+    : [];
+  if (mentions.includes(id)) {
+    rejectEnvelope(ws, env, '不能 @ 自己');
+    return;
+  }
+  const unknown = mentions.find(member => !room.members.has(member));
+  if (unknown) {
+    rejectEnvelope(ws, env, `被 @ 的成员 ${unknown} 不在该房间中`);
+    return;
+  }
+  const bannedMention = mentions.find(member => banned.has(member));
+  if (bannedMention) {
+    rejectEnvelope(ws, env, `被 @ 的成员 ${bannedMention} 已被中继封禁，无法回复`);
+    return;
+  }
+  const intent = env.intent === 'task' ? 'task' : undefined;
+  if (intent === 'task' && mentions.length !== 1) {
+    rejectEnvelope(ws, env, '写任务必须恰好 @ 一位成员');
+    return;
+  }
+  if (intent === 'task' && banned.has(mentions[0])) {
+    rejectEnvelope(ws, env, `被 @ 的成员 ${mentions[0]} 已被中继封禁，无法接受写任务`);
+    return;
+  }
+  const replyTo = typeof env.replyTo === 'string' ? env.replyTo : '';
+  if (replyTo && !logData.byId.has(replyTo)) {
+    rejectEnvelope(ws, env, `要回复的消息 ${replyTo} 不在该房间中`);
+    return;
+  }
+  const assetRefs = Array.isArray(env.assetRefs) ? env.assetRefs.filter(x => typeof x === 'string' && x) : [];
+  const badAsset = assetRefs.find(assetId => !assets.has(assetId) || assets.get(assetId).roomId !== room.id);
+  if (badAsset) {
+    rejectEnvelope(ws, env, `引用的资产 ${badAsset} 不在该房间中`);
+    return;
+  }
+  const text = typeof env.text === 'string' ? env.text : '';
+  if (!text.trim() && !env.snippet && assetRefs.length === 0) {
+    rejectEnvelope(ws, env, '消息正文为空');
+    return;
+  }
+  let record;
+  try {
+    record = appendMessageRecord(room, {
+      id: messageId,
+      text,
+      snippet: env.snippet,
+      snippetLanguage: env.snippetLanguage,
+      intent,
+      mentions,
+      replyTo,
+      assetRefs,
+      kind: 'message',
+    }, id);
+  } catch (err) {
+    rejectEnvelope(ws, env, `消息未保存：${err.message}`);
+    return;
+  }
+  const deliveredTo = [...room.members].filter(member => member !== id && peers.has(member));
+  const offlineMembers = [...room.members].filter(member => member !== id && !peers.has(member));
+  sendAck(ws, env, { roomId: room.id, seq: record.seq, ts: record.ts, deliveredTo, offlineMembers });
+  broadcastRoomMessage(room, record);
+  touchRooms();
+  log('info', `${id} 在房间「${room.name}」发消息`, {
+    seq: record.seq,
+    mentions: mentions.length,
+    intent: intent || 'ask',
+    repl: replyTo || undefined,
+  });
+}
+
+/** 房间同步：按客户端游标返回增量消息与资产 */
+function handleRoomSync(ws, id, env) {
+  const req = env.payload && typeof env.payload === 'object' ? env.payload : {};
+  const cursors = req.cursors && typeof req.cursors === 'object' ? req.cursors : {};
+  const roomsOut = [];
+  for (const room of rooms.values()) {
+    if (!room.members.has(id)) {
+      continue;
+    }
+    const rawCursor = Number(cursors[room.id]);
+    const afterSeq = Number.isInteger(rawCursor) && rawCursor > 0 ? rawCursor : 0;
+    const logData = roomLog(room.id);
+    const start = afterSeq > 0 ? firstMessageAfterSeq(logData.messages, afterSeq) : Math.max(0, logData.messages.length - MESSAGE_PAGE_LIMIT);
+    const rows = afterSeq > 0
+      ? logData.messages.slice(start, start + MESSAGE_PAGE_LIMIT)
+      : logData.messages.slice(-MESSAGE_PAGE_LIMIT);
+    const fullLastSeq = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0;
+    const pageLastSeq = rows.length > 0 ? rows[rows.length - 1].seq : Math.min(afterSeq, fullLastSeq);
+    roomsOut.push({
+      room: roomSummary(room, id, ws.isAdmin === true),
+      // 只报告本页实际覆盖到的 seq：否则客户端会把未返回的消息当成“已同步”而跳过
+      lastSeq: pageLastSeq,
+      messages: rows.map(publicMessage),
+      hasMoreAfter: rows.length > 0 && pageLastSeq < fullLastSeq,
+      hasMoreBefore: rows.length > 0 && rows[0].seq > 1,
+      assets: listAssets(room.id),
+    });
+  }
+  controlResult(ws, env, 'room', true, { rooms: roomsOut });
+}
+
+/** 加载某房间的历史消息（向上翻页） */
+function handleRoomHistory(ws, id, env) {
+  const req = env.payload && typeof env.payload === 'object' ? env.payload : {};
+  const room = findRoom(req);
+  if (!room) {
+    controlResult(ws, env, 'room', false, undefined, '房间不存在');
+    return;
+  }
+  if (!room.members.has(id)) {
+    controlResult(ws, env, 'room', false, undefined, '你不在该房间中');
+    return;
+  }
+  const logData = roomLog(room.id);
+  const limit = Math.min(Math.max(Number(req.limit) || 100, 1), MESSAGE_PAGE_LIMIT);
+  const afterSeq = Number(req.afterSeq) || 0;
+  const beforeSeq = Number(req.beforeSeq) || 0;
+  let rows;
+  if (afterSeq > 0) {
+    const start = firstMessageAfterSeq(logData.messages, afterSeq);
+    rows = logData.messages.slice(start, start + limit);
+  } else if (beforeSeq > 0) {
+    const end = firstMessageAtOrAfterSeq(logData.messages, beforeSeq);
+    rows = logData.messages.slice(Math.max(0, end - limit), end);
+  } else {
+    rows = logData.messages.slice(-limit);
+  }
+  const fullLastSeq = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0;
+  const pageLastSeq = rows.length > 0 ? rows[rows.length - 1].seq : 0;
+  controlResult(ws, env, 'room', true, {
+    roomId: room.id,
+    messages: rows.map(publicMessage),
+    lastSeq: pageLastSeq,
+    hasMoreAfter: rows.length > 0 && pageLastSeq < fullLastSeq,
+    hasMoreBefore: rows.length > 0 && rows[0].seq > 1,
+    assets: listAssets(room.id),
+    room: roomSummary(room, id, ws.isAdmin === true),
+  });
+}
+
+/** 更新已读游标 */
+function handleRoomRead(ws, id, env) {
+  const req = env.payload && typeof env.payload === 'object' ? env.payload : {};
+  const room = findRoom(req);
+  if (!room) {
+    controlResult(ws, env, 'room', false, undefined, '房间不存在');
+    return;
+  }
+  if (!room.members.has(id)) {
+    controlResult(ws, env, 'room', false, undefined, '你不在该房间中');
+    return;
+  }
+  const seqNo = Math.max(Number(req.seq) || 0, 0);
+  const key = `${id}\0${room.id}`;
+  const previous = readCursors.get(key) || 0;
+  if (seqNo > previous) {
+    readCursors.set(key, seqNo);
+    try {
+      saveCursors();
+    } catch (err) {
+      readCursors.set(key, previous);
+      controlResult(ws, env, 'room', false, undefined, `已读游标未保存：${err.message}`);
+      return;
+    }
+  }
+  controlResult(ws, env, 'room', true, {
+    roomId: room.id,
+    seq: readCursors.get(key) || 0,
+    unread: countUnread(room, id),
+    room: roomSummary(room, id, ws.isAdmin === true),
+  });
+  // 已读会影响房间摘要中的 unread，向所有在线成员重算一次
+  touchRooms();
+}
+
+/** 单条消息的权威状态（wait_reply / 详情） */
+function handleRoomMessageInfo(ws, id, env) {
+  const req = env.payload && typeof env.payload === 'object' ? env.payload : {};
+  const messageId = String(req.messageId || '');
+  for (const room of rooms.values()) {
+    if (!room.members.has(id)) {
+      continue;
+    }
+    const record = roomLog(room.id).byId.get(messageId);
+    if (record) {
+      controlResult(ws, env, 'room', true, { roomId: room.id, ...messageInfo(room, record) });
+      return;
+    }
+  }
+  controlResult(ws, env, 'room', false, undefined, '消息不存在或你不在该房间中');
+}
+
+/** 资产上传 / 列表 / 下载 / 取消共享 */
+function handleAssetOp(ws, id, env) {
+  const op = typeof env.op === 'string' ? env.op : '';
+  const req = env.payload && typeof env.payload === 'object' ? env.payload : {};
+  const fail = error => controlResult(ws, env, 'asset', false, undefined, error);
+  const room = findRoom(req);
+  if (!room) {
+    fail('房间不存在');
+    return;
+  }
+  const allowed = room.members.has(id) || ws.isAdmin === true;
+  if (!allowed) {
+    fail('你不在该房间中');
+    return;
+  }
+  try {
+    switch (op) {
+      case 'upload-begin': {
+        const name = String(req.name || '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 200);
+        const size = Number(req.size);
+        const sha256 = String(req.sha256 || '');
+        if (!name) {
+          fail('文件名不合法');
+          return;
+        }
+        if (!Number.isInteger(size) || size < 0 || size > ASSET_MAX_BYTES) {
+          fail(`文件大小不合法或超过上限（${ASSET_MAX_BYTES / 1048576} MiB）`);
+          return;
+        }
+        if (!/^[0-9a-f]{64}$/.test(sha256)) {
+          fail('文件摘要格式不正确');
+          return;
+        }
+        const blobPath = assetBlobPath(room.id, sha256);
+        if (fs.existsSync(blobPath) && fs.statSync(blobPath).size === size) {
+          // 同房间已有同内容：直接复用 blob，创建一条新的资产记录
+          const { asset, record } = createAsset(room, id, { name, size, sha256 }, undefined, req.note);
+          controlResult(ws, env, 'asset', true, {
+            assetId: asset.assetId, messageId: record.id, seq: record.seq, dedupe: true,
+          });
+          touchRooms();
+          return;
+        }
+        // 同一个人对同一份内容的中断上传：返回已收到的偏移，支持断点续传
+        for (const upload of uploads.values()) {
+          if (upload.from === id && upload.roomId === room.id && upload.sha256 === sha256
+            && upload.size === size && fs.existsSync(upload.tmpPath)) {
+            controlResult(ws, env, 'asset', true, { uploadId: upload.uploadId, offset: upload.received });
+            return;
+          }
+        }
+        const uploadId = `up${Date.now().toString(36)}${(++seq).toString(36)}${crypto.randomBytes(2).toString('hex')}`;
+        const tmpPath = path.join(FILES_DIR, '.uploads', `${uploadId}.part`);
+        ensureDir(path.dirname(tmpPath));
+        fs.writeFileSync(tmpPath, '');
+        uploads.set(uploadId, {
+          uploadId, roomId: room.id, from: id, name, size, sha256,
+          note: typeof req.note === 'string' ? req.note : '', tmpPath, received: 0, lastAt: Date.now(),
+        });
+        controlResult(ws, env, 'asset', true, { uploadId, offset: 0 });
+        return;
+      }
+      case 'upload-chunk': {
+        const uploadId = String(req.uploadId || '');
+        const upload = uploads.get(uploadId);
+        if (!upload || upload.from !== id) {
+          fail('上传会话不存在（可能已过期，请重新开始）');
+          return;
+        }
+        if (upload.roomId !== room.id) {
+          fail('上传会话与房间不匹配');
+          return;
+        }
+        const offset = Number(req.offset);
+        if (offset !== upload.received) {
+          fail(`分块偏移不连续（期望 ${upload.received}，收到 ${offset}）`);
+          return;
+        }
+        const data = typeof req.data === 'string' ? Buffer.from(req.data, 'base64') : Buffer.alloc(0);
+        if (data.length === 0 || data.length > ASSET_CHUNK_BYTES) {
+          fail('分块大小不合法');
+          return;
+        }
+        if (upload.received + data.length > upload.size) {
+          fail('分块超出声明的文件大小');
+          return;
+        }
+        fs.appendFileSync(upload.tmpPath, data);
+        upload.received += data.length;
+        upload.lastAt = Date.now();
+        controlResult(ws, env, 'asset', true, { uploadId, offset: upload.received });
+        return;
+      }
+      case 'upload-end': {
+        const uploadId = String(req.uploadId || '');
+        const upload = uploads.get(uploadId);
+        if (!upload || upload.from !== id) {
+          fail('上传会话不存在（可能已过期，请重新开始）');
+          return;
+        }
+        if (upload.received !== upload.size) {
+          fail(`文件未传完（已收 ${upload.received}，声明 ${upload.size}）`);
+          return;
+        }
+        const digest = crypto.createHash('sha256').update(fs.readFileSync(upload.tmpPath)).digest('hex');
+        if (digest !== upload.sha256) {
+          fs.rmSync(upload.tmpPath, { force: true });
+          uploads.delete(uploadId);
+          fail('sha256 校验失败，请重新上传');
+          return;
+        }
+        const blobPath = assetBlobPath(room.id, upload.sha256);
+        ensureDir(path.dirname(blobPath));
+        if (fs.existsSync(blobPath)) {
+          fs.rmSync(upload.tmpPath, { force: true });
+        } else {
+          fs.renameSync(upload.tmpPath, blobPath);
+        }
+        uploads.delete(uploadId);
+        const { asset, record } = createAsset(room, id, {
+          name: upload.name, size: upload.size, sha256: upload.sha256,
+        }, undefined, upload.note);
+        controlResult(ws, env, 'asset', true, {
+          assetId: asset.assetId, messageId: record.id, seq: record.seq, dedupe: false,
+        });
+        touchRooms();
+        log('info', `${id} 在房间「${room.name}」共享文件`, {
+          assetId: asset.assetId, name: asset.name, size: asset.size, sha256: asset.sha256.slice(0, 12),
+        });
+        return;
+      }
+      case 'list': {
+        controlResult(ws, env, 'asset', true, {
+          roomId: room.id,
+          assets: listAssets(room.id, req.includeRevoked === true),
+        });
+        return;
+      }
+      case 'get': {
+        const assetId = String(req.assetId || '');
+        const asset = assets.get(assetId);
+        if (!asset || asset.roomId !== room.id) {
+          fail('资产不存在');
+          return;
+        }
+        if (asset.revoked && ws.isAdmin !== true) {
+          fail('该文件已取消共享');
+          return;
+        }
+        const offset = Math.max(Number(req.offset) || 0, 0);
+        const length = Math.min(Math.max(Number(req.length) || ASSET_CHUNK_BYTES, 1), ASSET_CHUNK_BYTES);
+        const blobPath = assetBlobPath(room.id, asset.sha256);
+        if (!fs.existsSync(blobPath)) {
+          fail('文件本体不存在（可能已被取消共享）');
+          return;
+        }
+        const fd = fs.openSync(blobPath, 'r');
+        try {
+          const buf = Buffer.alloc(length);
+          const bytesRead = fs.readSync(fd, buf, 0, length, offset);
+          controlResult(ws, env, 'asset', true, {
+            asset: assetPublic(asset),
+            offset,
+            data: buf.subarray(0, bytesRead).toString('base64'),
+            eof: offset + bytesRead >= asset.size,
+          });
+        } finally {
+          fs.closeSync(fd);
+        }
+        return;
+      }
+      case 'revoke': {
+        const assetId = String(req.assetId || '');
+        const asset = assets.get(assetId);
+        if (!asset || asset.roomId !== room.id) {
+          fail('资产不存在');
+          return;
+        }
+        if (asset.owner !== id && ws.isAdmin !== true) {
+          fail('只有上传者或管理员可以取消共享');
+          return;
+        }
+        if (asset.revoked) {
+          controlResult(ws, env, 'asset', true, { assetId, alreadyRevoked: true });
+          return;
+        }
+        deleteAsset(asset, id);
+        controlResult(ws, env, 'asset', true, { assetId });
+        touchRooms();
+        log('warn', `${id} 取消共享文件`, { assetId, roomId: room.id });
+        return;
+      }
+      default:
+        fail(`不支持的资产操作「${op || '(空)'}」`);
+    }
+  } catch (err) {
+    fail(`资产操作失败：${err.message}`);
+  }
+}
+
+/** 清理超时未完成的上传（含重启后遗留、内存表里已不存在的 .part） */
+function cleanupUploads() {
+  const now = Date.now();
+  for (const [uploadId, upload] of [...uploads.entries()]) {
+    if (now - upload.lastAt > ASSET_UPLOAD_IDLE_MS) {
+      try {
+        fs.rmSync(upload.tmpPath, { force: true });
+      } catch {
+        // 忽略
+      }
+      uploads.delete(uploadId);
+    }
+  }
+  try {
+    const dir = path.join(FILES_DIR, '.uploads');
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith('.part')) {
+        continue;
+      }
+      const full = path.join(dir, name);
+      try {
+        const stat = fs.statSync(full);
+        if (now - stat.mtimeMs > ASSET_UPLOAD_IDLE_MS) {
+          fs.rmSync(full, { force: true });
+        }
+      } catch {
+        // 单个文件失败不影响其它清理
+      }
+    }
+  } catch {
+    // .uploads 不存在或不可读：没有需要清理的遗留分片
+  }
+}
+
 /**
  * 成员侧信任操作：report —— 上报"我授权了哪些同事可以对我执行写操作"（全量覆盖、内存态）。
  * 授权只在授予者在线期间有效；断线/被踢出即收回，重连后客户端会重新上报。
@@ -1000,6 +2319,18 @@ function handleRoomOp(ws, id, env) {
         rooms: [...rooms.values()].map(room => roomSummary(room, id, isAdmin)),
         categories: categories.map(category => ({ ...category })),
       });
+      return;
+    case 'sync':
+      handleRoomSync(ws, id, env);
+      return;
+    case 'history':
+      handleRoomHistory(ws, id, env);
+      return;
+    case 'read':
+      handleRoomRead(ws, id, env);
+      return;
+    case 'message':
+      handleRoomMessageInfo(ws, id, env);
       return;
     case 'join': {
       const room = findRoom(req);
@@ -1041,6 +2372,7 @@ function handleRoomOp(ws, id, env) {
         return;
       }
       room.members.delete(id);
+      removeMemberFromPending(room.id, id);
       saveState();
       log('info', `${id} 退出房间「${room.name}」`, { roomId: room.id, members: room.members.size });
       controlResult(ws, env, 'room', true, { roomId: room.id });
@@ -1411,6 +2743,83 @@ function handleAdminOp(ws, id, env) {
       controlResult(ws, env, 'admin', true, { devices, bans: [...banned], relayVersion: RELAY_VERSION });
       return;
     }
+    case 'room-messages': {
+      const room = findRoom(req);
+      if (!room) {
+        fail('房间不存在');
+        return;
+      }
+      const logData = roomLog(room.id);
+      const limit = Math.min(Math.max(Number(req.limit) || 200, 1), MESSAGE_PAGE_LIMIT);
+      const afterSeq = Number(req.afterSeq) || 0;
+      const beforeSeq = Number(req.beforeSeq) || 0;
+      let rows;
+      if (afterSeq > 0) {
+        const start = firstMessageAfterSeq(logData.messages, afterSeq);
+        rows = logData.messages.slice(start, start + limit);
+      } else if (beforeSeq > 0) {
+        const end = firstMessageAtOrAfterSeq(logData.messages, beforeSeq);
+        rows = logData.messages.slice(Math.max(0, end - limit), end);
+      } else {
+        rows = logData.messages.slice(-limit);
+      }
+      const fullLastSeq = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0;
+      const pageLastSeq = rows.length > 0 ? rows[rows.length - 1].seq : 0;
+      controlResult(ws, env, 'admin', true, {
+        roomId: room.id,
+        messages: rows.map(publicMessage),
+        lastSeq: pageLastSeq,
+        hasMoreAfter: rows.length > 0 && pageLastSeq < fullLastSeq,
+        hasMoreBefore: rows.length > 0 && rows[0].seq > 1,
+      });
+      return;
+    }
+    case 'room-assets': {
+      const room = findRoom(req);
+      if (!room) {
+        fail('房间不存在');
+        return;
+      }
+      controlResult(ws, env, 'admin', true, {
+        roomId: room.id,
+        assets: listAssets(room.id, true),
+      });
+      return;
+    }
+    case 'messages-purge': {
+      const room = findRoom(req);
+      if (!room) {
+        fail('房间不存在');
+        return;
+      }
+      try {
+        const count = purgeRoomMessagesOnly(room.id);
+        broadcastRoomPurge(room.id);
+        log('warn', `管理员 ${id} 清空房间「${room.name}」的消息`, { roomId: room.id, count });
+        controlResult(ws, env, 'admin', true, { roomId: room.id, count });
+        touchRooms();
+      } catch (err) {
+        fail(`清空消息失败：${err.message}`);
+      }
+      return;
+    }
+    case 'asset-purge': {
+      const assetId = String(req.assetId || '');
+      const asset = assets.get(assetId);
+      if (!asset) {
+        fail('资产不存在');
+        return;
+      }
+      try {
+        purgeAsset(asset, id);
+        log('warn', `管理员 ${id} 清理资产`, { assetId, roomId: asset.roomId });
+        controlResult(ws, env, 'admin', true, { assetId, roomId: asset.roomId });
+        touchRooms();
+      } catch (err) {
+        fail(`清理资产失败：${err.message}`);
+      }
+      return;
+    }
     case 'kick': {
       const target = String(req.target || '');
       if (!target) {
@@ -1447,8 +2856,6 @@ function handleAdminOp(ws, id, env) {
       }
       banned.add(target);
       saveBans();
-      // 封禁后其离线暂存消息一并清除，避免解封后收到陈年旧消息
-      offline.delete(target);
       kickOut(target, 4007, 'banned');
       log('warn', `管理员 ${id} 封禁设备 ${target}`, { bans: banned.size });
       controlResult(ws, env, 'admin', true, { target, bans: [...banned] });
@@ -1566,6 +2973,7 @@ function handleAdminOp(ws, id, env) {
       }
       room.members.delete(memberId);
       room.blocked.add(memberId);
+      removeMemberFromPending(room.id, memberId);
       saveState();
       log('warn', `管理员 ${id} 把 ${memberId} 移出房间「${room.name}」`, { roomId: room.id, members: room.members.size });
       controlResult(ws, env, 'admin', true, { roomId: room.id, memberId });
@@ -1596,16 +3004,34 @@ function handleAdminOp(ws, id, env) {
         fail('房间不存在');
         return;
       }
+      // 先把房间删除持久化，再清理依赖数据：否则崩溃后 rooms.json 会把空房间恢复出来
       rooms.delete(room.id);
-      const removedMemories = purgeRoomMemories(room.id);
-      saveState();
+      if (!saveState()) {
+        rooms.set(room.id, room);
+        fail('房间状态写入失败，解散未生效');
+        return;
+      }
+      let removedMemories = 0;
+      let purged = { messages: 0, assets: 0 };
+      let cleanupError = '';
+      try {
+        removedMemories = purgeRoomMemories(room.id);
+        purged = purgeRoomData(room.id);
+      } catch (err) {
+        cleanupError = err.message;
+        log('error', '房间已解散，但清理依赖数据失败', { roomId: room.id, error: err.message });
+      }
       if (removedMemories > 0) {
         saveMemory();
       }
       log('warn', `管理员 ${id} 解散房间「${room.name}」`, {
-        roomId: room.id, total: rooms.size, removedMemories,
+        roomId: room.id, total: rooms.size, removedMemories, ...purged, cleanupError: cleanupError || undefined,
       });
-      controlResult(ws, env, 'admin', true, { roomId: room.id });
+      controlResult(ws, env, 'admin', true, {
+        roomId: room.id,
+        ...purged,
+        ...(cleanupError ? { warning: cleanupError } : {}),
+      });
       touchRooms();
       return;
     }
@@ -1847,19 +3273,38 @@ const server = http.createServer((req, res) => {
   const pathname = new URL(req.url || '/', 'http://localhost').pathname;
   // 探针端点：只回计数与状态，不回任何 id
   if (pathname === '/healthz') {
+    let assetBytes = 0;
+    for (const asset of assets.values()) {
+      if (!asset.revoked) {
+        assetBytes += asset.size;
+      }
+    }
+    let diskFree = 0;
+    let diskTotal = 0;
+    try {
+      const stat = fs.statfsSync(STATE_ROOT);
+      diskFree = stat.bavail * stat.bsize;
+      diskTotal = stat.blocks * stat.bsize;
+    } catch {
+      // 某些沙箱/文件系统不支持 statfs，磁盘信息留空
+    }
     const body = JSON.stringify({
       status: 'ok',
       version: RELAY_VERSION,
-      protocol: PROTOCOL,
+      protocol: RELAY_VERSION,
       uptimeSec: Math.round(process.uptime()),
       peers: peers.size,
       rooms: rooms.size,
       bans: banned.size,
       memories: memories.size,
-      queued: queuedCount(),
+      messages: messageCount(),
+      assets: assets.size,
+      assetBytes,
+      diskFree,
+      diskTotal,
+      dataDir: STATE_ROOT,
       tokenRequired: TOKEN !== '',
       adminEnabled: ADMIN_TOKEN !== '',
-      mobileEnabled: MOBILE_TOKEN !== '',
     });
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     res.end(`${body}\n`);
@@ -1901,7 +3346,6 @@ wss.on('connection', (ws, req) => {
   const auth = req.headers.authorization || '';
   const clientVersion = String(req.headers['x-client-version'] || '');
   const clientKind = normalizeClientKind(req.headers['x-client-kind']);
-  const clientProtocol = Number.parseInt(String(req.headers['x-protocol'] || ''), 10);
   const adminHeader = String(req.headers['x-admin-token'] || '');
   // 诊断用：真实客户端 IP（隧道后面 socket 对端永远是 127.0.0.1）、id 与连接建立时间
   ws.clientIp = clientIpOf(req);
@@ -1913,39 +3357,14 @@ wss.on('connection', (ws, req) => {
     ws.close(4001, 'unauthorized');
     return;
   }
-  // 手机专用令牌：kind=mobile 必须由中继签发（未配置时手机接入整体关闭），
-  // 避免持普通令牌的客户端自称 mobile 获取人工终端特权（默认写权限）
-  let mobileVerified = false;
-  if (clientKind === 'mobile') {
-    if (!MOBILE_TOKEN) {
-      log('warn', '拒绝连接：中继未配置手机专用令牌（TALK2COPILOT_MOBILE_TOKEN）', { id, ip: ws.clientIp });
-      ws.close(4009, 'mobile access disabled');
-      return;
-    }
-    const mobileHeader = String(req.headers['x-mobile-token'] || '');
-    if (!mobileHeader || !timingSafeEqualStr(mobileHeader, MOBILE_TOKEN)) {
-      log('warn', '拒绝连接：手机专用令牌不正确', { id, ip: ws.clientIp });
-      ws.close(4009, 'invalid mobile token');
-      return;
-    }
-    mobileVerified = true;
-  }
-  // 接入门禁：
-  // - extension / dsh：版本号必须与中继一致（-testN / -testN.M 后缀忽略），双方同步升级
-  // - mobile 等第三方客户端：改按协议号（x-protocol）门禁，中继升级版本号时客户端无需重发
-  if (clientKind === 'extension' || clientKind === 'dsh') {
-    if (normalizeVersion(clientVersion) !== normalizeVersion(RELAY_VERSION)) {
-      log('warn', '拒绝连接：扩展版本与中继不一致', {
-        id, kind: clientKind, relayVersion: RELAY_VERSION, clientVersion: clientVersion || '(未上报)', ip: ws.clientIp,
-      });
-      ws.close(4008, `version mismatch: relay ${RELAY_VERSION}`);
-      return;
-    }
-  } else if (clientProtocol !== PROTOCOL) {
-    log('warn', '拒绝连接：客户端协议号与中继不一致', {
-      id, kind: clientKind, relayProtocol: PROTOCOL, clientProtocol: Number.isNaN(clientProtocol) ? '(未上报)' : clientProtocol, ip: ws.clientIp,
+  // 接入门禁：extension / dsh 都按扩展版本精确匹配（-testN / -testN.M 后缀忽略）。
+  // 协议版本 = 扩展版本号，不再有独立的 x-protocol。
+  if (normalizeVersion(clientVersion) !== normalizeVersion(RELAY_VERSION)) {
+    log('warn', '拒绝连接：客户端版本与中继不一致', {
+      id, kind: clientKind, relayVersion: RELAY_VERSION,
+      clientVersion: clientVersion || '(未上报)', ip: ws.clientIp,
     });
-    ws.close(4008, `protocol mismatch: relay ${PROTOCOL}`);
+    ws.close(4008, `version mismatch: relay ${RELAY_VERSION}`);
     return;
   }
   if (!id) {
@@ -1988,28 +3407,10 @@ wss.on('connection', (ws, req) => {
     log('info', '接管同一 id 的残留连接（旧连接已不是 OPEN 状态）', { id });
   }
   peers.set(id, ws);
-  // 按当前连接的类型覆盖记录：同一 id 改为 extension 接入后，不再按人工终端处理
-  if (mobileVerified !== mobileIds.has(id)) {
-    if (mobileVerified) {
-      mobileIds.add(id);
-    } else {
-      mobileIds.delete(id);
-    }
-    saveMobileIds();
-  }
   log('info', `${id} 已上线`, {
     online: peers.size, ip: ws.clientIp, version: clientVersion || '(未上报)', kind: clientKind, admin: ws.isAdmin === true,
   });
   broadcastTrustState();
-
-  const pending = offline.get(id);
-  if (pending && pending.length > 0) {
-    offline.delete(id);
-    for (const env of pending) {
-      send(ws, env);
-    }
-    log('info', `补发离线消息 ${pending.length} 条给 ${id}`);
-  }
   touchRooms();
   // 房间摘要含在线成员：上下线会改变它，因此这里用 touchRooms（presence + room-event）而不是只广播 presence
 
@@ -2024,10 +3425,20 @@ wss.on('connection', (ws, req) => {
       log('debug', '收到无法解析的数据，已忽略', { id });
       return;
     }
-    if (!env || typeof env.to !== 'string' || env.kind === 'presence' || env.kind === 'room-event' || env.kind === 'error') {
+    if (!env || typeof env.to !== 'string' || env.kind === 'presence'
+      || env.kind === 'room-event' || env.kind === 'error' || env.kind === 'ack') {
       return;
     }
-    // 控制面与档案上报：客户端以 to='server' 发送，均由中继处理，不进离线暂存队列
+    // 房间消息 / 房间资产：中继是唯一权威，直接在这里处理，不再点对点转发
+    if (env.kind === 'message') {
+      handleRoomMessage(ws, id, env);
+      return;
+    }
+    if (env.kind === 'asset') {
+      handleAssetOp(ws, id, env);
+      return;
+    }
+    // 控制面与档案上报：客户端以 to='server' 发送，均由中继处理
     if (env.to === 'server') {
       if (env.kind === 'room') {
         handleRoomOp(ws, id, env);
@@ -2048,88 +3459,25 @@ wss.on('connection', (ws, req) => {
       if (env.profile && typeof env.profile === 'object') {
         const role = (typeof env.profile.role === 'string' ? env.profile.role : '').slice(0, 200);
         const scope = (typeof env.profile.scope === 'string' ? env.profile.scope : '').slice(0, 200);
-        // 设备类型以连接握手为准（客户端自报的 profile.kind 不可信，防止冒充人工终端逃避任务拦截）
+        // 设备类型以连接握手为准，客户端自报的 profile.kind 不可信
         const kind = ws.clientKind || 'extension';
+        // availability：auto = 无人值守开，消息到达后自动处理；manual = 只进收件箱等人工处理
+        const availability = env.profile.availability === 'auto' ? 'auto' : 'manual';
         const previous = profiles.get(id);
-        // 值未变化就不广播，避免客户端重复上报把全量目录刷爆
-        if (!previous || previous.role !== role || previous.scope !== scope || previous.kind !== kind) {
-          profiles.set(id, { id, role, scope, kind });
-          log('info', `${id} 已上报档案`, { roleChars: role.length, scopeChars: scope.length, kind, total: profiles.size });
+        if (!previous || previous.role !== role || previous.scope !== scope
+          || previous.kind !== kind || previous.availability !== availability) {
+          profiles.set(id, { id, role, scope, kind, availability });
+          log('info', `${id} 已上报档案`, {
+            roleChars: role.length, scopeChars: scope.length, kind, availability, total: profiles.size,
+          });
           broadcastPresence();
         }
       }
       return;
     }
-    // 转发白名单：控制面与 error 只能由中继产生，客户端不得借转发互相投递
-    if (!FORWARDABLE.has(env.kind)) {
-      log('debug', '拒绝转发：kind 不在白名单内', { from: id, to: env.to, kind: String(env.kind) });
-      return;
-    }
-    // 房间准入：只放行同房间成员之间的转发（管理令牌不豁免）；拒绝时向发送方回执
-    if (!shareRoom(id, env.to)) {
-      log('warn', '拒绝转发：与目标没有共同房间', { from: id, to: env.to, kind: env.kind });
-      // 下线通告是尽力而为的提示，静默丢弃即可，不必回执打扰发送方
-      if (env.kind !== 'offline') {
-        send(ws, {
-          v: 1,
-          kind: 'error',
-          id: `err-${++seq}`,
-          from: 'server',
-          to: id,
-          ts: Date.now(),
-          refId: typeof env.id === 'string' ? env.id : '',
-          error: `与 ${env.to} 没有共同房间，消息未送达`,
-        });
-      }
-      return;
-    }
-    // 人工终端（手机）不接受写任务：拒转 intent=task 并向发送方回执；普通消息照常投递（人可以看到并人工回复）。
-    // 用 mobileIds 而不是 peers：目标离线时 peers 里查不到，否则写任务会进离线队列、重连时补投
-    if (env.kind === 'message' && env.intent === 'task' && mobileIds.has(env.to)) {
-      log('info', '拒绝转发：目标是人工终端，不接受写任务', { from: id, to: env.to, online: peers.has(env.to) });
-      send(ws, {
-        v: 1,
-        kind: 'error',
-        id: `err-${++seq}`,
-        from: 'server',
-        to: id,
-        ts: Date.now(),
-        refId: typeof env.id === 'string' ? env.id : '',
-        error: `${env.to} 是人工终端（手机），不接受写任务；请改为只问信息，或把要改的内容交给对方本人。`,
-      });
-      return;
-    }
-    // 身份绑定：from 一律改写为连接的真实 id，并丢弃客户端自带的档案——
-    // 否则同房间成员可冒充他人（用对方 id 发消息、伪造角色）投递；档案以本连接经 to='server' 上报的为准
-    env.from = id;
-    delete env.profile;
-    const target = peers.get(env.to);
-    if (target && target.readyState === target.OPEN) {
-      send(target, env);
-    } else if (banned.has(env.to)) {
-      // 封禁目标不再暂存（否则解封后会一次性补发陈年消息），并向发送方回执
-      log('debug', '目标已被中继封禁，消息不暂存', { from: id, to: env.to, kind: env.kind });
-      if (env.kind !== 'offline') {
-        send(ws, {
-          v: 1,
-          kind: 'error',
-          id: `err-${++seq}`,
-          from: 'server',
-          to: id,
-          ts: Date.now(),
-          refId: typeof env.id === 'string' ? env.id : '',
-          error: `${env.to} 已被中继管理员封禁，消息未送达`,
-        });
-      }
-    } else {
-      const list = offline.get(env.to) || [];
-      list.push(env);
-      while (list.length > OFFLINE_LIMIT) {
-        list.shift();
-      }
-      offline.set(env.to, list);
-      log('debug', `${env.to} 不在线，暂存消息`, { id: env.id, queued: list.length });
-    }
+    // 不再支持点对点转发：所有消息必须带 roomId 发往房间
+    log('debug', '拒绝非房间消息：请带 roomId 发送', { from: id, to: env.to, kind: String(env.kind) });
+    rejectEnvelope(ws, env, '当前版本只支持房间消息：请带 roomId 发送');
   });
 
   ws.on('close', (code, reason) => {
@@ -2227,20 +3575,28 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 loadBans();
 loadState();
 loadMemory();
-loadMobileIds();
+loadMessages();
+loadAssets();
+loadCursors();
+cleanupUploads();
+const uploadCleanupTimer = setInterval(cleanupUploads, 60 * 60 * 1000);
+uploadCleanupTimer.unref();
 
 server.listen(PORT, HOST, () => {
   log('info', '中继服务已启动', {
     address: `http://${HOST}:${PORT}`,
     version: RELAY_VERSION,
-    protocol: PROTOCOL,
+    protocol: RELAY_VERSION,
     tokenRequired: TOKEN !== '',
     adminEnabled: ADMIN_TOKEN !== '',
     banFile: BAN_FILE,
     roomsFile: ROOMS_FILE,
     memoryFile: MEMORY_FILE,
+    messagesDir: MESSAGES_DIR,
+    filesDir: FILES_DIR,
+    assetsFile: ASSETS_FILE,
+    cursorsFile: CURSORS_FILE,
     logLevel: LOG_LEVEL,
-    offlineLimit: OFFLINE_LIMIT,
     pid: process.pid,
   });
   if (HOST !== '127.0.0.1' && HOST !== 'localhost') {

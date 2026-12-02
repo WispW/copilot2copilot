@@ -1,10 +1,10 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { FileHub } from './files';
+import { AssetHub } from './assets';
 import { log } from './logger';
 import { notify } from './notify';
-import { makeEnvelope, MemoryEntry, MessageEnvelope } from './protocol';
+import { MemoryEntry, RoomMessage, RoomSummary } from './protocol';
 import { colleagueEnabled, Store } from './store';
 import { Transport } from './transport/types';
 
@@ -16,168 +16,268 @@ function truncate(text: string, max = 600): string {
   return text.length > max ? `${text.slice(0, max)}…（已截断）` : text;
 }
 
-/**
- * 回复宽限期：回复到达但暂无等待者时先保留一段时间，
- * 期间任何 wait_reply 都能直接认领并取消异步注入；超时才走注入新对话。
- * 这样能覆盖「等待刚超时、下一次 wait_reply 还没注册」的空档（模型生成下一次调用需要几秒）。
- */
-export const REPLY_CLAIM_GRACE_MS = 12_000;
-
-/**
- * 消息正文看起来像"要对方动手"的写请求（只用于给模型提示，不改变任何行为）。
- * 实测模型会忘记传 intent=task，把它当只读消息发出去、被对方按只读约定拒绝。
- */
-function looksLikeWriteRequest(text: string): boolean {
-  return /(新建|创建|写入|写一个|写一行|改成|改为|修改|删除|移除|添加|加上|执行|跑一次|跑一遍|安装|提交|commit)/i.test(text);
-}
-
-/** intent=ask 但正文像写请求时给模型一条提醒（不拦截，只是让它知道该怎么重发） */
-function taskIntentHint(intent: 'ask' | 'task', text: string): string | undefined {
-  if (intent === 'task' || !looksLikeWriteRequest(text)) {
-    return undefined;
-  }
-  return '本次按只读消息发出（intent=ask），对方不会修改它的代码或环境。若你要的是对方真的动手，请重新发送并显式带上 intent="task"；对方未开启「可执行」时会回复无法执行。';
-}
-
-/**
- * 找不到收件人时的报错：把"你有多少个沟通方、多少个在线、该填什么"讲清楚。
- * 实测报错只写「有多个沟通方时必须显式指定 to」会让人以为是配置没填，其实是没写 to。
- */
-function missingTargetError(store: Store, transport: Transport | undefined, to?: string): string {
-  const mine = store.config.identity.id;
-  const others = store.config.colleagues.filter(c => c.id !== mine && c.relayPeerId !== mine);
-  if (others.length === 0) {
-    return '当前没有可用的 Copilot：请确认本机档案已完善并已连上中继（列表由中继自动登记）。';
-  }
-  const online = others.filter(c => transport?.isOnline(c.id));
-  if (!to && online.length > 1) {
-    return `未指定 to：当前有 ${online.length} 位在线沟通方（已配置 ${others.length} 位），必须显式指定，例如 to: "${online[0].id}"。`
-      + '可用列表见 talk2copilot_list_colleagues（默认只含在线的同事，且不含你自己）。';
-  }
-  return `找不到沟通方 “${to ?? '（未指定）'}”。请先调用 talk2copilot_list_colleagues 查看可用列表（默认只含在线的同事，且不含你自己）。`;
-}
-
-/** 等待某条消息的回复：由注入器在收到 reply 时唤醒；无等待者的回复先进入宽限期等待认领 */
-export class ReplyWaiter {
-  private readonly waiters = new Map<string, (env: MessageEnvelope) => void>();
-  /** 已到达但暂无等待者的回复：request_id → {env, timer} */
-  private readonly unclaimed = new Map<string, { env: MessageEnvelope; timer: ReturnType<typeof setTimeout> }>();
-  /** 宽限期结束仍无人认领时的回调（由注入器设置：异步注入新对话） */
-  onUnclaimed?: (env: MessageEnvelope) => void;
-
-  waitFor(id: string, timeoutMs: number, token?: vscode.CancellationToken): Promise<MessageEnvelope | undefined> {
-    // 宽限期内已有到达的回复：直接认领，避免继续等待空转
-    const buffered = this.unclaimed.get(id);
-    if (buffered) {
-      clearTimeout(buffered.timer);
-      this.unclaimed.delete(id);
-      log(`[wait] 直接认领宽限期内的回复（request_id=${id}）`);
-      return Promise.resolve(buffered.env);
+/** 解析本次要操作的房间：只允许已加入的房间（房间列表以中继下发为准） */
+function resolveJoinedRoom(store: Store, input: string | undefined, action: string): RoomSummary {
+  const joined = store.getRooms().filter(room => room.joined);
+  const raw = (input ?? '').trim();
+  if (!raw) {
+    if (joined.length === 1) {
+      return joined[0];
     }
-    return new Promise<MessageEnvelope | undefined>(resolve => {
-      let settled = false;
+    if (joined.length === 0) {
+      throw new Error(`你还没有加入任何房间，无法${action}。请先在「房间」页凭密码加入一个房间。`);
+    }
+    throw new Error(`你加入了多个房间（${joined.map(room => room.name).join('、')}），请用 room 参数指明要${action}哪个房间。`);
+  }
+  const room = joined.find(item => item.id === raw || item.name === raw);
+  if (!room) {
+    throw new Error(`房间「${raw}」不存在或你还没有加入。请先在「房间」页加入后再试。`);
+  }
+  return room;
+}
+
+/**
+ * 规范化 @ 列表：去重、去空白、去自己；被 @ 的成员必须仍在房间里。
+ * intent=task 时必须恰好 @ 一人（唯一执行者）。
+ */
+function normalizeMentions(store: Store, room: RoomSummary, raw: unknown, intent: 'ask' | 'task'): string[] {
+  const me = store.config.identity.id;
+  const list = Array.isArray(raw)
+    ? [...new Set(raw
+      .filter((value): value is string => typeof value === 'string')
+      .map(value => value.trim())
+      .filter(Boolean))]
+    : [];
+  if (list.includes(me)) {
+    throw new Error('不能 @ 自己：@ 用于请对方回复。');
+  }
+  const members = new Set(room.members ?? []);
+  const unknown = list.find(member => members.size > 0 && !members.has(member));
+  if (unknown) {
+    throw new Error(`被 @ 的成员 ${unknown} 不在房间「${room.name}」中。`);
+  }
+  const disabled = list.find(member => {
+    const colleague = store.findColleague(member);
+    return colleague && !colleagueEnabled(colleague);
+  });
+  if (disabled) {
+    throw new Error(`被 @ 的成员 ${disabled} 已被本机停用，不能作为发送目标。请先在「成员」页启用它，或改为 @ 其他成员。`);
+  }
+  if (intent === 'task' && list.length !== 1) {
+    throw new Error('写任务必须恰好 @ 一位成员：被 @ 的人负责执行并回复。');
+  }
+  return list;
+}
+
+/** 一次等待的权威结果 */
+export interface WaitOutcome {
+  replies: RoomMessage[];
+  pendingMembers: string[];
+  timedOut: boolean;
+}
+
+interface WaitState {
+  expected: string[];
+  mode: 'all' | 'any';
+  replies: Map<string, RoomMessage>;
+  pending: Set<string>;
+  done: boolean;
+  finish(timedOut: boolean): void;
+}
+
+/**
+ * 等待某条消息的有效回复：只有被 @ 的成员发来的、且 replyTo 指向该消息的回复才算数。
+ * 同一条消息可以同时有多个等待者（并发工具调用），回复到达时会全部唤醒。
+ */
+export class ReplyWaiter {
+  private readonly waiters = new Map<string, Set<WaitState>>();
+
+  waitFor(
+    messageId: string,
+    mentioned: string[],
+    timeoutMs: number,
+    mode: 'all' | 'any',
+    token?: vscode.CancellationToken,
+    initial?: { replies?: RoomMessage[]; pendingMembers?: string[] },
+  ): Promise<WaitOutcome> {
+    const expected = [...new Set(mentioned)];
+    const replies = new Map<string, RoomMessage>();
+    for (const reply of initial?.replies ?? []) {
+      // 未被 @ 的成员回复不能算作有效回复
+      if (expected.includes(reply.from)) {
+        replies.set(reply.from, reply);
+      }
+    }
+    const pending = new Set((initial?.pendingMembers ?? expected).filter(member => expected.includes(member)));
+    for (const from of replies.keys()) {
+      pending.delete(from);
+    }
+    return new Promise<WaitOutcome>(resolve => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let sub: vscode.Disposable | undefined;
-      const waiter = (env?: MessageEnvelope) => {
-        if (settled) {
+      let state: WaitState;
+      const finish = (timedOut: boolean): void => {
+        if (state.done) {
           return;
         }
-        settled = true;
-        // 仅当自己仍是最新的注册者时才移除，避免误删后注册的等待者
-        if (this.waiters.get(id) === waiter) {
-          this.waiters.delete(id);
-        }
+        state.done = true;
         if (timer) {
           clearTimeout(timer);
         }
         sub?.dispose();
-        resolve(env);
+        const set = this.waiters.get(messageId);
+        if (set) {
+          set.delete(state);
+          if (set.size === 0) {
+            this.waiters.delete(messageId);
+          }
+        }
+        resolve({
+          replies: [...state.replies.values()].sort((a, b) => a.seq - b.seq),
+          pendingMembers: [...state.pending],
+          timedOut,
+        });
       };
-      timer = setTimeout(() => {
-        log(`[wait] 等待超时（request_id=${id}，${Math.round(timeoutMs / 1000)}s）`);
-        waiter(undefined);
-      }, Math.max(timeoutMs, 1000));
-      sub = token?.onCancellationRequested(() => {
-        log(`[wait] 等待被取消（request_id=${id}）`);
-        waiter(undefined);
-      });
-      this.waiters.set(id, waiter);
+      state = { expected, mode, replies, pending, done: false, finish };
+      if (state.pending.size === 0 || (mode === 'any' && state.replies.size > 0)) {
+        finish(false);
+        return;
+      }
+      let set = this.waiters.get(messageId);
+      if (!set) {
+        set = new Set();
+        this.waiters.set(messageId, set);
+      }
+      set.add(state);
+      timer = setTimeout(() => finish(true), Math.max(timeoutMs, 1000));
+      sub = token?.onCancellationRequested(() => finish(true));
     });
   }
 
-  /** 收到 reply 时调用；命中等待中的请求则返回 true */
-  resolve(env: MessageEnvelope): boolean {
-    if (env.kind !== 'reply' || !env.requestId) {
-      return false;
-    }
-    const waiter = this.waiters.get(env.requestId);
-    if (!waiter) {
-      return false;
-    }
-    this.waiters.delete(env.requestId);
-    waiter(env);
-    return true;
-  }
-
   /**
-   * 回复到达且无等待者时调用：进入宽限期等待认领。
-   * 同一 request_id 已有待认领回复时返回 false（视为重复回复，由调用方忽略）。
+   * 用中继的权威状态修正等待者：查询 messageInfo 与注册等待者之间到达的回复不能丢。
+   * 只会采纳 expected（原消息被 @ 成员）的回复。
    */
-  buffer(env: MessageEnvelope): boolean {
-    const id = env.requestId;
-    if (!id || this.unclaimed.has(id)) {
+  seed(messageId: string, info: { replies?: RoomMessage[]; pendingMembers?: string[] }): boolean {
+    const set = this.waiters.get(messageId);
+    if (!set) {
       return false;
     }
-    const timer = setTimeout(() => {
-      this.unclaimed.delete(id);
-      log(`[wait] 回复宽限期结束仍无人认领（request_id=${id}），转为异步注入`);
-      this.onUnclaimed?.(env);
-    }, REPLY_CLAIM_GRACE_MS);
-    this.unclaimed.set(id, { env, timer });
+    for (const state of [...set]) {
+      for (const reply of info.replies ?? []) {
+        if (state.expected.includes(reply.from)) {
+          state.replies.set(reply.from, reply);
+        }
+      }
+      if (Array.isArray(info.pendingMembers)) {
+        state.pending = new Set(info.pendingMembers.filter(member => state.expected.includes(member)));
+      }
+      for (const from of state.replies.keys()) {
+        state.pending.delete(from);
+      }
+      if (!state.done && (state.pending.size === 0 || (state.mode === 'any' && state.replies.size > 0))) {
+        state.finish(false);
+      }
+    }
     return true;
   }
 
-  /** 从历史记录认领回复（wait_reply 命中已完成记录）时调用：取消待注入的宽限期 */
-  claim(id: string): boolean {
-    const entry = this.unclaimed.get(id);
-    if (!entry) {
+  /** 收到房间消息时调用；命中等待中的请求并计入有效回复则返回 true */
+  resolve(msg: RoomMessage): boolean {
+    if (!msg.replyTo) {
       return false;
     }
-    clearTimeout(entry.timer);
-    this.unclaimed.delete(id);
-    log(`[wait] 已认领回复并取消注入（request_id=${id}）`);
-    return true;
+    const set = this.waiters.get(msg.replyTo);
+    if (!set) {
+      return false;
+    }
+    let matched = false;
+    for (const state of [...set]) {
+      if (!state.expected.includes(msg.from)) {
+        continue;
+      }
+      matched = true;
+      state.replies.set(msg.from, msg);
+      state.pending.delete(msg.from);
+      if (!state.done && (state.pending.size === 0 || (state.mode === 'any' && state.replies.size > 0))) {
+        state.finish(false);
+      }
+    }
+    return matched;
   }
+}
 
-  /**
-   * 消息被中继拒绝（如与目标没有共同房间）：让等待者立即以失败说明结束，不必空等到超时。
-   * @returns 是否命中了等待中的请求
-   */
-  fail(id: string, reason: string): boolean {
-    const waiter = this.waiters.get(id);
-    if (!waiter) {
-      return false;
-    }
-    this.waiters.delete(id);
-    waiter(makeEnvelope({ kind: 'reply', from: 'server', to: '', requestId: id, text: `【消息未送达】${reason}` }));
-    return true;
+/**
+ * 等待某条消息的回复：
+ * 1) 先注册等待者，避免 messageInfo 查询与注册之间的回复丢失；
+ * 2) 查询中继权威状态后 seed 修正；
+ * 3) 超时后再查一次：成员可能已离开/被移出，relay 已清除其回复义务。
+ */
+async function waitForMessageReplies(
+  transport: Transport,
+  waiters: ReplyWaiter,
+  messageId: string,
+  mentions: string[],
+  waitSec: number,
+  mode: 'all' | 'any',
+  token?: vscode.CancellationToken,
+): Promise<WaitOutcome> {
+  const outcomePromise = waiters.waitFor(messageId, mentions, waitSec * 1000, mode, token);
+  const info = await transport.messageInfo(messageId);
+  const infoData = info.ok
+    ? (info.env?.payload ?? {}) as { pendingMembers?: string[]; replies?: RoomMessage[] }
+    : {};
+  waiters.seed(messageId, {
+    pendingMembers: Array.isArray(infoData.pendingMembers) ? infoData.pendingMembers : mentions,
+    replies: Array.isArray(infoData.replies) ? infoData.replies : [],
+  });
+  const outcome = await outcomePromise;
+  if (!outcome.timedOut) {
+    return outcome;
   }
+  // 超时后重新取权威状态：成员退出/被移出后 relay 会清除其义务，不能继续按旧快照空等
+  const again = await transport.messageInfo(messageId);
+  if (!again.ok) {
+    return outcome;
+  }
+  const data = (again.env?.payload ?? {}) as { pendingMembers?: string[]; replies?: RoomMessage[] };
+  const replies = new Map<string, RoomMessage>();
+  for (const reply of outcome.replies) {
+    replies.set(reply.from, reply);
+  }
+  for (const reply of data.replies ?? []) {
+    if (mentions.includes(reply.from)) {
+      replies.set(reply.from, reply);
+    }
+  }
+  const pending = (Array.isArray(data.pendingMembers) ? data.pendingMembers : outcome.pendingMembers)
+    .filter(member => mentions.includes(member));
+  return {
+    replies: [...replies.values()].sort((a, b) => a.seq - b.seq),
+    pendingMembers: pending,
+    timedOut: pending.length > 0,
+  };
 }
 
 export interface ToolDeps {
   store: Store;
   waiters: ReplyWaiter;
   getTransport(): Transport | undefined;
-  fileHub: FileHub;
+  assetHub: AssetHub;
 }
 
 interface SendInput {
-  to?: string;
+  room?: string;
+  /** 重试时可复用上次失败的 message_id，作为中继幂等键 */
+  client_message_id?: string;
+  /** 被 @ 的成员：非空 = 这些成员必须回复；空/缺省 = 通知类 */
+  mentions?: string[];
   message: string;
   snippet?: string;
   snippet_language?: string;
+  /** 缺省 0：不等待；只有显式给值才等待 */
   wait_seconds?: number;
-  /** 默认 ask（只问信息）；task = 请求对方执行写操作（对方未授权时会被拒） */
+  /** 默认 ask（只问信息）；task = 请被 @ 的那一位执行写操作 */
   intent?: 'ask' | 'task';
 }
 
@@ -185,25 +285,33 @@ export class SendMessageTool implements vscode.LanguageModelTool<SendInput> {
   constructor(private readonly deps: ToolDeps) {}
 
   async prepareInvocation(options: vscode.LanguageModelToolInvocationPrepareOptions<SendInput>): Promise<vscode.PreparedToolInvocation> {
-    const colleague = this.deps.store.findColleague(options.input.to);
-    const target = colleague ? `${colleague.id}（${colleague.role || '档案未同步'}）` : '未配置的沟通方';
+    const store = this.deps.store;
+    let target = '当前房间';
+    try {
+      const room = resolveJoinedRoom(store, options.input.room, '发送消息');
+      target = `${room.name}（${room.id}）`;
+    } catch {
+      // 解析失败时保留通用文案，invoke 会给出准确原因
+    }
     const body = truncate(options.input.message);
     const code = options.input.snippet
       ? `\n\n\`\`\`${options.input.snippet_language ?? ''}\n${truncate(options.input.snippet)}\n\`\`\``
       : '';
     const isTask = options.input.intent === 'task';
-    const authorized = Boolean(colleague && this.deps.store.getGrantedBy().includes(colleague.id));
+    const mentions = Array.isArray(options.input.mentions) ? options.input.mentions.filter(Boolean) : [];
     const scope = isTask
-      ? `（写任务：对方将在其用户授权的范围内执行修改并回报；${authorized ? '对方已授权执行' : '对方尚未授权，可能被拒绝'}）`
-      : '（对方只会提供信息，不会修改其代码或环境）';
+      ? `（写任务：只有被 @ 的 ${mentions[0] ?? '成员'} 会执行并回复；对方未开启「可执行」时会被拒绝）`
+      : mentions.length > 0
+        ? `（被 @ 的 ${mentions.join('、')} 必须回复）`
+        : '（通知类：没有 @ 任何人，不产生待回复）';
     return {
       invocationMessage: isTask
-        ? `正在向 ${colleague?.id ?? '沟通方'} 派发写任务`
-        : `正在向 ${colleague?.id ?? '沟通方'} 发送消息`,
+        ? `正在向 ${target} 派发写任务`
+        : `正在向 ${target} 发送消息`,
       confirmationMessages: {
-        title: isTask ? '向同事派发写任务' : '向同事发送消息',
+        title: isTask ? '向房间派发写任务' : '向房间发送消息',
         message: new vscode.MarkdownString(
-          `将以下内容发送给 **${target}**${scope}：\n\n---\n\n${body}${code}`,
+          `将以下内容发送到 **${target}**${scope}：\n\n---\n\n${body}${code}`,
         ),
       },
     };
@@ -221,94 +329,107 @@ export class SendMessageTool implements vscode.LanguageModelTool<SendInput> {
     if (missingSelf.length > 0) {
       throw new Error(`你的档案尚未完善（缺少：${missingSelf.join('、')}），暂不能通信。请打开 Copilot2Copilot 配置界面补全“我的档案”。`);
     }
-    if (input.to && input.to === store.config.identity.id) {
-      throw new Error('不能给自己发送消息：to 要填对方的 id（你自己的 id 不会出现在 Copilot 列表里）。');
-    }
-    const colleague = store.findColleague(input.to);
-    if (!colleague) {
-      throw new Error(missingTargetError(store, transport, input.to));
-    }
-    // 停用优先于档案检查：这样报错说的是真正的原因（用户主动停用，而非等待同步）
-    if (!colleagueEnabled(colleague)) {
-      throw new Error(`沟通方 ${colleague.id} 已被停用，不能发送。如需与它通信，请在 Copilot2Copilot 配置界面启用它。`);
-    }
-    if (!store.hasPeerProfile(colleague)) {
-      throw new Error(`尚未同步到同事 ${colleague.id} 的档案（角色/负责内容），暂不能通信。请确认对方已完善自己的档案并保持在线，且中继服务端已升级（未升级的中继不下发档案）。`);
-    }
-
+    const room = resolveJoinedRoom(store, input.room, '发送消息');
     const intent: 'ask' | 'task' = input.intent === 'task' ? 'task' : 'ask';
-    if (intent === 'task' && colleague.kind === 'mobile') {
-      throw new Error(`${colleague.id} 是人工终端（用户本人的手机），不能执行写任务：请改为只问信息，或把要改的内容交给本机处理。`);
+    const mentions = normalizeMentions(store, room, input.mentions, intent);
+    const text = String(input.message ?? '').trim();
+    if (!text && !input.snippet) {
+      throw new Error('消息正文为空：请提供 message，或至少附带一个 snippet。');
     }
-    log(`[tool] send_message → ${colleague.id}（意图=${intent}，等待=${input.wait_seconds ?? 0}s，片段=${input.snippet ? '有' : '无'}）`);
-    const env = makeEnvelope({
-      kind: 'message',
+    log(`[tool] send_message → 房间 ${room.name}（@ ${mentions.length} 人，意图=${intent}，等待=${input.wait_seconds ?? 0}s）`);
+    const result = await transport.sendRoomMessage({
+      ...(input.client_message_id ? { id: input.client_message_id } : {}),
+      roomId: room.id,
+      text,
+      ...(input.snippet ? { snippet: input.snippet, snippetLanguage: input.snippet_language } : {}),
+      intent,
+      ...(mentions.length > 0 ? { mentions } : {}),
+    });
+    if (!result.ok) {
+      return json({
+        status: 'failed',
+        message_id: result.messageId || input.client_message_id,
+        room: { id: room.id, name: room.name },
+        error: result.error ?? '中继拒绝',
+        hint: '若消息可能已被中继保存（超时/断线），请带相同的 client_message_id 重试：中继会返回原来的 seq，不会重复入库。',
+      });
+    }
+    const local: RoomMessage = {
+      id: result.messageId,
+      roomId: room.id,
+      seq: result.seq ?? 0,
+      ts: result.ts ?? Date.now(),
       from: identity.id,
-      to: colleague.id,
-      text: input.message,
-      snippet: input.snippet,
-      snippetLanguage: input.snippet_language,
-      profile: identity,
-      intent,
-    });
-    const reachable = transport.isOnline(colleague.id);
-    await transport.send(env);
-    await store.appendMessage({
-      id: env.id,
-      direction: 'out',
-      peerId: colleague.id,
-      text: input.message,
-      snippet: input.snippet,
-      snippetLanguage: input.snippet_language,
-      intent,
-      ts: env.ts,
-      done: false,
-    });
-
-    // 默认等待对方回复（取配置的“等待回复默认超时”），显式传 0 才不等待
-    const waitSec = Math.min(Math.max(input.wait_seconds ?? store.config.behavior.waitTimeoutSec, 0), 180);
-    const intentHint = taskIntentHint(intent, input.message);
+      text,
+      ...(input.snippet ? { snippet: input.snippet, snippetLanguage: input.snippet_language } : {}),
+      ...(intent === 'task' ? { intent: 'task' as const } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
+      kind: 'message',
+    };
+    await store.appendMessage(local);
+    const delivery = {
+      delivered_to: result.deliveredTo ?? [],
+      offline_members: result.offlineMembers ?? [],
+    };
+    const taskNote = intent === 'task' && mentions[0] && !store.getGrantedBy().includes(mentions[0])
+      ? '对方尚未在本机开启「可执行」授权，可能拒绝执行；如被拒，请把情况交给本机用户，不要反复重发。'
+      : undefined;
+    if (mentions.length === 0) {
+      return json({
+        status: 'accepted',
+        message_id: result.messageId,
+        seq: result.seq,
+        room: { id: room.id, name: room.name },
+        mentions: [],
+        ...delivery,
+        hint: '通知类消息：没有 @ 任何人，不产生待回复；房间成员仍会在时间线里看到它。',
+      });
+    }
+    const waitSec = Math.min(Math.max(Number(input.wait_seconds) || 0, 0), 180);
     if (waitSec <= 0) {
       return json({
-        status: reachable ? 'sent' : 'queued',
-        request_id: env.id,
-        target: colleague.id,
-        intent,
-        ...(intentHint ? { intent_hint: intentHint } : {}),
-        hint: reachable
-          ? '已按请求不等待回复；之后可用 talk2copilot_wait_reply 获取结果，或查看收件箱。'
-          : '对方当前离线，消息已在本机排队，待其上线后自动重发。',
+        status: 'accepted',
+        message_id: result.messageId,
+        seq: result.seq,
+        room: { id: room.id, name: room.name },
+        mentions,
+        ...delivery,
+        ...(taskNote ? { task_note: taskNote } : {}),
+        hint: `已 @ ${mentions.join('、')}，默认不等待。需要答案时用 talk2copilot_wait_reply（request_id="${result.messageId}"）。`,
       });
     }
-    const reply = await waiters.waitFor(env.id, waitSec * 1000, token);
-    if (!reply) {
-      log(`[tool] send_message 等待未命中（消息 ${env.id}，已等 ${waitSec}s）`);
-      return json({
-        status: 'pending',
-        request_id: env.id,
-        target: colleague.id,
-        intent,
-        ...(intentHint ? { intent_hint: intentHint } : {}),
-        hint: reachable
-          ? `已等待 ${waitSec} 秒仍未收到回复。请先用 talk2copilot_list_colleagues 确认对方是否仍在线：`
-            + `在线 → 暂停当前任务的其他步骤，立即连续调用 talk2copilot_wait_reply（request_id="${env.id}"，每次最长 180 秒）继续等待；`
-            + `已离线 → 停止空等，把情况汇报给本机用户（对方上线后可再继续等待）。`
-            + `不要在等待期间推进其他工作——那样回复到达时可能已没有等待者，只能作为排队消息注入对话。`
-          : `对方当前离线（消息已在本机排队），等待 ${waitSec} 秒未收到回复。请先用 talk2copilot_list_colleagues 确认对方是否已上线：`
-            + `上线后用 talk2copilot_wait_reply（request_id="${env.id}"）继续等待；对方上线并回复后即可拿到结果。`
-            + `等待期间不要推进依赖该回复的步骤。`,
-      });
-    }
-    log(`[tool] send_message 已收到回复（消息 ${env.id}）`);
+    const outcome = await waitForMessageReplies(
+      transport,
+      waiters,
+      result.messageId,
+      mentions,
+      waitSec,
+      'all',
+      token,
+    );
+    const status = outcome.pendingMembers.length === 0
+      ? 'answered'
+      : outcome.replies.length > 0 ? 'partial' : 'pending';
     return json({
-      status: 'ok',
-      request_id: env.id,
-      target: colleague.id,
-      intent,
-      ...(intentHint ? { intent_hint: intentHint } : {}),
-      reply: reply.text,
-      reply_snippet: reply.snippet,
-      reply_snippet_language: reply.snippetLanguage,
+      status,
+      message_id: result.messageId,
+      seq: result.seq,
+      room: { id: room.id, name: room.name },
+      mentions,
+      ...delivery,
+      ...(taskNote ? { task_note: taskNote } : {}),
+      replies: outcome.replies.map(reply => ({
+        message_id: reply.id,
+        from: reply.from,
+        text: truncate(reply.text, 2000),
+        ...(reply.snippet ? { snippet: truncate(reply.snippet, 2000) } : {}),
+        mentions: reply.mentions ?? [],
+      })),
+      pending_members: outcome.pendingMembers,
+      timed_out: outcome.timedOut,
+      ...(outcome.timedOut
+        ? { hint: `已等待 ${waitSec} 秒；还没回复的成员：${outcome.pendingMembers.join('、') || '(无)'}。可继续调用 talk2copilot_wait_reply，或用 list_inbox 查看房间时间线。` }
+        : {}),
     });
   }
 }
@@ -316,6 +437,8 @@ export class SendMessageTool implements vscode.LanguageModelTool<SendInput> {
 interface WaitReplyInput {
   request_id: string;
   timeout_seconds?: number;
+  /** 多个被 @ 成员时：all = 等全部回复（默认）；any = 任一回复即返回 */
+  wait_mode?: 'all' | 'any';
 }
 
 export class WaitReplyTool implements vscode.LanguageModelTool<WaitReplyInput> {
@@ -323,62 +446,111 @@ export class WaitReplyTool implements vscode.LanguageModelTool<WaitReplyInput> {
 
   async prepareInvocation(options: vscode.LanguageModelToolInvocationPrepareOptions<WaitReplyInput>): Promise<vscode.PreparedToolInvocation> {
     return {
-      invocationMessage: '等待同事回复',
+      invocationMessage: '等待房间回复',
       confirmationMessages: {
-        title: '等待同事回复',
+        title: '等待房间回复',
         message: `等待消息 ${options.input.request_id} 的回复。`,
       },
     };
   }
 
   async invoke(options: vscode.LanguageModelToolInvocationOptions<WaitReplyInput>, token: vscode.CancellationToken): Promise<vscode.LanguageModelToolResult> {
-    const { store, waiters } = this.deps;
+    const { store, waiters, getTransport } = this.deps;
     const input = options.input;
-    const record = store.findMessage(input.request_id);
-    if (!record || record.direction !== 'out') {
-      throw new Error(`找不到编号为 ${input.request_id} 的已发送消息，请核对 request_id。`);
+    const transport = getTransport();
+    if (!transport) {
+      throw new Error('通信通道未连接。请打开 Copilot2Copilot 界面点「连接」后再等待回复。');
     }
-    if (!colleagueEnabled(store.findColleague(record.peerId))) {
+    const info = await transport.messageInfo(input.request_id);
+    if (!info.ok) {
+      throw new Error(`找不到消息 ${input.request_id}：${info.error ?? '它可能不在你加入的房间中'}`);
+    }
+    const data = (info.env?.payload ?? {}) as {
+      roomId?: string;
+      message?: RoomMessage;
+      pendingMembers?: string[];
+      replies?: RoomMessage[];
+    };
+    const message = data.message;
+    if (!message) {
+      throw new Error(`中继未返回消息 ${input.request_id} 的详情。`);
+    }
+    const mentions = message.mentions ?? [];
+    const pendingMembers = Array.isArray(data.pendingMembers) ? data.pendingMembers : [];
+    const replies = Array.isArray(data.replies) ? data.replies : [];
+    if (mentions.length === 0) {
       return json({
-        status: 'blocked',
+        status: 'answered',
         request_id: input.request_id,
-        hint: `沟通方 ${record.peerId} 已被停用，不会再有回复。请不要再等待；如需继续，可在配置界面启用该沟通方。`,
+        room: { id: data.roomId ?? message.roomId },
+        note: '这条消息是通知类（没有 @ 任何人），不产生待回复。',
       });
     }
-    if (record.done) {
-      // 回复可能刚到达、正处于宽限期：认领它并取消异步注入，避免同一回复既进工具又进对话
-      const claimed = this.deps.waiters.claim(input.request_id);
-      log(`[tool] wait_reply 命中已完成记录（request_id=${input.request_id}${claimed ? '，已取消待注入的回复' : ''}）`);
-      return json({ status: 'ok', request_id: input.request_id, reply: record.replyText });
-    }
-    const defaultSec = store.config.behavior.waitTimeoutSec;
-    const waitSec = Math.min(Math.max(input.timeout_seconds ?? defaultSec, 1), 180);
-    const reply = await waiters.waitFor(input.request_id, waitSec * 1000, token);
-    if (!reply) {
+    if (pendingMembers.length === 0) {
       return json({
-        status: 'pending',
+        status: 'answered',
         request_id: input.request_id,
-        hint: `已等待 ${waitSec} 秒仍未收到回复。请先用 talk2copilot_list_colleagues 确认对方是否仍在线：`
-          + `在线 → 继续调用 talk2copilot_wait_reply（每次最长 180 秒）等待本条回复，期间保持当前任务不推进；`
-          + `已离线 → 停止空等，把情况汇报给本机用户（对方上线后可再继续等待）。`,
+        room: { id: data.roomId ?? message.roomId },
+        mentions,
+        replies: replies.map(reply => ({
+          message_id: reply.id,
+          from: reply.from,
+          text: truncate(reply.text, 2000),
+          mentions: reply.mentions ?? [],
+        })),
+        pending_members: [],
       });
     }
-    log(`[tool] wait_reply 已收到回复（request_id=${input.request_id}）`);
+    const waitSec = Math.min(Math.max(Number(input.timeout_seconds) || store.config.behavior.waitTimeoutSec, 1), 180);
+    const mode: 'all' | 'any' = input.wait_mode === 'any' ? 'any' : 'all';
+    log(`[tool] wait_reply ${input.request_id}（模式=${mode}，${waitSec}s）`);
+    const outcome = await waitForMessageReplies(
+      transport,
+      waiters,
+      input.request_id,
+      mentions,
+      waitSec,
+      mode,
+      token,
+    );
+    const status = mode === 'any' && outcome.replies.length > 0
+      ? 'answered'
+      : outcome.pendingMembers.length === 0
+        ? 'answered'
+        : outcome.replies.length > 0 ? 'partial' : 'pending';
     return json({
-      status: 'ok',
+      status,
       request_id: input.request_id,
-      reply: reply.text,
-      reply_snippet: reply.snippet,
-      reply_snippet_language: reply.snippetLanguage,
+      room: { id: data.roomId ?? message.roomId },
+      mentions,
+      replies: outcome.replies.map(reply => ({
+        message_id: reply.id,
+        from: reply.from,
+        text: truncate(reply.text, 2000),
+        ...(reply.snippet ? { snippet: truncate(reply.snippet, 2000) } : {}),
+        mentions: reply.mentions ?? [],
+      })),
+      pending_members: outcome.pendingMembers,
+      timed_out: outcome.timedOut,
+      ...(outcome.timedOut
+        ? { hint: `已等待 ${waitSec} 秒；还没回复的成员：${outcome.pendingMembers.join('、') || '(无)'}。可继续等待，或用 list_inbox 查看房间时间线。` }
+        : {}),
     });
   }
 }
 
 interface ReplyInput {
+  room?: string;
+  /** 重试时可复用上次失败的 message_id，作为中继幂等键 */
+  client_message_id?: string;
   request_id: string;
   message: string;
   snippet?: string;
   snippet_language?: string;
+  /** 本次回复要 @ 的成员：非空 = 新一轮必须回复；空 = 本轮结束，不产生新待回复 */
+  mentions?: string[];
+  /** task = 请被 @ 的那一位执行写操作 */
+  intent?: 'ask' | 'task';
 }
 
 export class ReplyMessageTool implements vscode.LanguageModelTool<ReplyInput> {
@@ -386,13 +558,19 @@ export class ReplyMessageTool implements vscode.LanguageModelTool<ReplyInput> {
 
   async prepareInvocation(options: vscode.LanguageModelToolInvocationPrepareOptions<ReplyInput>): Promise<vscode.PreparedToolInvocation> {
     const record = this.deps.store.findMessage(options.input.request_id);
-    const to = record ? `给 ${record.peerId}` : '给同事';
+    const place = record
+      ? `${record.roomId}（回复 ${record.from}）`
+      : '房间';
+    const mentions = Array.isArray(options.input.mentions) ? options.input.mentions.filter(Boolean) : [];
+    const scope = mentions.length > 0
+      ? `（本轮继续：被 @ 的 ${mentions.join('、')} 必须回复）`
+      : '（本轮结束：不 @ 任何人，不产生新的待回复）';
     return {
-      invocationMessage: `正在${to}回复`,
+      invocationMessage: `正在${place}回复`,
       confirmationMessages: {
-        title: '回复同事消息',
+        title: '回复房间消息',
         message: new vscode.MarkdownString(
-          `回复 ${record?.peerId ?? ''}（${options.input.request_id}，仅提供信息）：\n\n---\n\n${truncate(options.input.message)}` +
+          `回复 ${options.input.request_id}${scope}：\n\n---\n\n${truncate(options.input.message)}` +
           (options.input.snippet ? `\n\n\`\`\`${options.input.snippet_language ?? ''}\n${truncate(options.input.snippet)}\n\`\`\`` : '')
         ),
       },
@@ -411,37 +589,66 @@ export class ReplyMessageTool implements vscode.LanguageModelTool<ReplyInput> {
       throw new Error(`你的档案尚未完善（缺少：${missingSelf.join('、')}），暂不能通信。请打开 Copilot2Copilot 配置界面补全“我的档案”。`);
     }
     const original = store.findMessage(input.request_id);
-    if (!original || original.direction !== 'in') {
-      throw new Error(`找不到编号为 ${input.request_id} 的同事消息（或该消息不是你收到的）。请用 talk2copilot_list_inbox 核对。`);
+    const foundRoom = original
+      ? store.getRooms().find(room => room.id === original.roomId && room.joined)
+      : undefined;
+    const room = foundRoom ?? resolveJoinedRoom(store, input.room, '回复消息');
+    const intent: 'ask' | 'task' = input.intent === 'task' ? 'task' : 'ask';
+    const mentions = normalizeMentions(store, room, input.mentions, intent);
+    const text = String(input.message ?? '').trim();
+    if (!text && !input.snippet) {
+      throw new Error('回复正文为空：请提供 message，或至少附带一个 snippet。');
     }
-    const colleague = store.findColleague(original.peerId);
-    if (!colleague) {
-      throw new Error(`找不到沟通方 ${original.peerId}，无法回复。`);
-    }
-    if (!colleagueEnabled(colleague)) {
-      throw new Error(`沟通方 ${colleague.id} 已被停用，不能回复。如需与它通信，请在 Copilot2Copilot 配置界面启用它。`);
-    }
-    if (!store.hasPeerProfile(colleague)) {
-      throw new Error(`对方（${original.peerId}）的档案尚未同步（角色/负责内容），暂不能回复。请确认对方已完善档案并保持连接。`);
-    }
-    log(`[tool] reply_message → ${original.peerId}（request_id=${input.request_id}）`);
-    const env = makeEnvelope({
-      kind: 'reply',
-      from: store.config.identity.id,
-      to: original.peerId,
-      requestId: input.request_id,
-      text: input.message,
-      snippet: input.snippet,
-      snippetLanguage: input.snippet_language,
-      profile: store.config.identity,
+    log(`[tool] reply_message ${input.request_id} → 房间 ${room.name}（@ ${mentions.length} 人）`);
+    const result = await transport.sendRoomMessage({
+      ...(input.client_message_id ? { id: input.client_message_id } : {}),
+      roomId: room.id,
+      text,
+      ...(input.snippet ? { snippet: input.snippet, snippetLanguage: input.snippet_language } : {}),
+      replyTo: input.request_id,
+      intent,
+      ...(mentions.length > 0 ? { mentions } : {}),
     });
-    await transport.send(env);
-    await store.markDone(input.request_id, input.message);
-    // 写任务回报给对方的提示（默认开，可在「行为」页静音）
-    if (original.intent === 'task') {
-      notify(`写任务已回报：${original.peerId}`, truncate(input.message, 160), store.config.behavior.notify !== false);
+    if (!result.ok) {
+      return json({
+        status: 'failed',
+        message_id: result.messageId || input.client_message_id,
+        room: { id: room.id, name: room.name },
+        reply_to: input.request_id,
+        error: result.error ?? '中继拒绝',
+        hint: '若回复可能已被中继保存（超时/断线），请带相同的 client_message_id 重试。',
+      });
     }
-    return json({ status: 'ok', request_id: input.request_id, target: original.peerId });
+    const local: RoomMessage = {
+      id: result.messageId,
+      roomId: room.id,
+      seq: result.seq ?? 0,
+      ts: result.ts ?? Date.now(),
+      from: store.config.identity.id,
+      text,
+      ...(input.snippet ? { snippet: input.snippet, snippetLanguage: input.snippet_language } : {}),
+      ...(intent === 'task' ? { intent: 'task' as const } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
+      replyTo: input.request_id,
+      kind: 'message',
+    };
+    await store.appendMessage(local);
+    if (original?.intent === 'task' && mentions.length === 0) {
+      notify(`写任务已回报：${original.from}`, truncate(text, 160), store.config.behavior.notify !== false);
+    }
+    return json({
+      status: 'ok',
+      message_id: result.messageId,
+      seq: result.seq,
+      room: { id: room.id, name: room.name },
+      reply_to: input.request_id,
+      mentions,
+      delivered_to: result.deliveredTo ?? [],
+      offline_members: result.offlineMembers ?? [],
+      hint: mentions.length === 0
+        ? '本轮结束：没有 @ 任何人，不产生新的待回复。'
+        : `新一轮：被 @ 的 ${mentions.join('、')} 必须回复。`,
+    });
   }
 }
 
@@ -480,7 +687,7 @@ function formatSize(bytes: number): string {
 }
 
 interface SendFileInput {
-  to?: string;
+  room?: string;
   path: string;
   message?: string;
 }
@@ -489,22 +696,27 @@ export class SendFileTool implements vscode.LanguageModelTool<SendFileInput> {
   constructor(private readonly deps: ToolDeps) {}
 
   async prepareInvocation(options: vscode.LanguageModelToolInvocationPrepareOptions<SendFileInput>): Promise<vscode.PreparedToolInvocation> {
-    const colleague = this.deps.store.findColleague(options.input.to);
-    const target = colleague ? `${colleague.id}（${colleague.role || '档案未同步'}）` : '未配置的沟通方';
+    let target = '当前房间';
+    try {
+      const room = resolveJoinedRoom(this.deps.store, options.input.room, '共享文件');
+      target = `${room.name}（${room.id}）`;
+    } catch {
+      // 解析失败时由 invoke 报准确原因
+    }
     let desc: string;
     try {
       const abs = resolveFilePath(options.input.path);
       const stat = fs.statSync(abs);
       desc = `**${path.basename(abs)}**（${formatSize(stat.size)}）\n\n源路径：${abs}`;
     } catch (err) {
-      desc = `无法读取待发送文件：${(err as Error).message}`;
+      desc = `无法读取待共享文件：${(err as Error).message}`;
     }
     return {
-      invocationMessage: `正在向 ${colleague?.id ?? '沟通方'} 发送文件`,
+      invocationMessage: `正在向 ${target} 共享文件`,
       confirmationMessages: {
-        title: '向同事发送文件',
+        title: '向房间共享文件',
         message: new vscode.MarkdownString(
-          `把以下文件发送给 **${target}**（对方只能读取，是否落地由对方用户决定）：\n\n---\n\n${desc}` +
+          `把以下文件上传到 **${target}** 的共享文件列表（房间成员都可下载，上传者可取消共享）：\n\n---\n\n${desc}` +
           (options.input.message ? `\n\n附言：${truncate(options.input.message)}` : ''),
         ),
       },
@@ -512,7 +724,7 @@ export class SendFileTool implements vscode.LanguageModelTool<SendFileInput> {
   }
 
   async invoke(options: vscode.LanguageModelToolInvocationOptions<SendFileInput>, token: vscode.CancellationToken): Promise<vscode.LanguageModelToolResult> {
-    const { store, fileHub } = this.deps;
+    const { store, assetHub } = this.deps;
     const input = options.input;
     if (!this.deps.getTransport()) {
       throw new Error('通信通道未连接。请打开 Copilot2Copilot 界面点「连接」，并确认中继地址、令牌与档案 id 无误。');
@@ -521,43 +733,108 @@ export class SendFileTool implements vscode.LanguageModelTool<SendFileInput> {
     if (missingSelf.length > 0) {
       throw new Error(`你的档案尚未完善（缺少：${missingSelf.join('、')}），暂不能通信。请打开 Copilot2Copilot 配置界面补全“我的档案”。`);
     }
-    if (input.to && input.to === store.config.identity.id) {
-      throw new Error('不能给自己发送文件：to 要填对方的 id（你自己的 id 不会出现在 Copilot 列表里）。');
-    }
-    const colleague = store.findColleague(input.to);
-    if (!colleague) {
-      throw new Error(missingTargetError(store, this.deps.getTransport(), input.to));
-    }
-    if (!colleagueEnabled(colleague)) {
-      throw new Error(`沟通方 ${colleague.id} 已被停用，不能发送。如需与它通信，请在 Copilot2Copilot 配置界面启用它。`);
-    }
-    if (!store.hasPeerProfile(colleague)) {
-      throw new Error(`尚未同步到同事 ${colleague.id} 的档案（角色/负责内容），暂不能通信。请确认对方已完善自己的档案并保持连接。`);
-    }
+    const room = resolveJoinedRoom(store, input.room, '共享文件');
     const filePath = resolveFilePath(input.path);
-    log(`[tool] send_file → ${colleague.id}（${filePath}）`);
-    const result = await fileHub.sendFile(colleague.id, filePath, input.message ?? '', token);
-    await store.appendMessage({
-      id: result.transferId,
-      direction: 'out',
-      peerId: colleague.id,
-      text: input.message ?? '',
-      ts: Date.now(),
-      done: false,
-      file: { name: result.meta.name, size: result.meta.size, sha256: result.meta.sha256, path: filePath },
-    });
+    log(`[tool] send_file → 房间 ${room.name}（${filePath}）`);
+    const result = await assetHub.shareFile(room.id, filePath, input.message ?? '', token);
     return json({
       status: 'ok',
-      request_id: result.transferId,
-      target: colleague.id,
-      file: { name: result.meta.name, size: result.meta.size, sha256: result.meta.sha256 },
-      saved_name: result.savedName,
-      hint: '文件已送达对方收件箱（sha256 已校验），对方 Copilot 会收到带本机路径的通知。若你在附言里提了问题，可用 talk2copilot_wait_reply 继续等待回复；对方是否把文件应用到其工作区由对方用户决定。',
+      room: { id: room.id, name: room.name },
+      asset_id: result.assetId,
+      message_id: result.messageId,
+      seq: result.seq,
+      dedupe: result.dedupe === true,
+      hint: '文件已上传到中继的房间共享文件列表：房间成员可随时用 talk2copilot_list_files 查看、用 talk2copilot_get_file 下载；文件事件不产生待回复。',
+    });
+  }
+}
+
+interface ListFilesInput {
+  room?: string;
+  include_revoked?: boolean;
+}
+
+export class ListFilesTool implements vscode.LanguageModelTool<ListFilesInput> {
+  constructor(private readonly deps: ToolDeps) {}
+
+  async invoke(options: vscode.LanguageModelToolInvocationOptions<ListFilesInput>): Promise<vscode.LanguageModelToolResult> {
+    const { store, assetHub } = this.deps;
+    const room = resolveJoinedRoom(store, options.input.room, '查看文件');
+    const list = await assetHub.list(room.id, options.input.include_revoked === true);
+    return json({
+      room: { id: room.id, name: room.name },
+      count: list.length,
+      note: '这是中继下发的房间共享文件权威列表；下载用 talk2copilot_get_file。已取消共享的文件默认不列出。',
+      files: list.map(asset => ({
+        asset_id: asset.assetId,
+        name: asset.name,
+        size: asset.size,
+        sha256: asset.sha256,
+        owner: asset.owner,
+        created_at: new Date(asset.createdAt).toLocaleString(),
+        message_id: asset.messageId,
+        revoked: Boolean(asset.revoked),
+      })),
+    });
+  }
+}
+
+interface GetFileInput {
+  room?: string;
+  asset_id: string;
+}
+
+export class GetFileTool implements vscode.LanguageModelTool<GetFileInput> {
+  constructor(private readonly deps: ToolDeps) {}
+
+  async invoke(options: vscode.LanguageModelToolInvocationOptions<GetFileInput>, token: vscode.CancellationToken): Promise<vscode.LanguageModelToolResult> {
+    const { store, assetHub } = this.deps;
+    const room = resolveJoinedRoom(store, options.input.room, '下载文件');
+    const assetId = String(options.input.asset_id ?? '').trim();
+    if (!assetId) {
+      throw new Error('请提供 asset_id（来自 talk2copilot_list_files）。');
+    }
+    const result = await assetHub.download(room.id, assetId, token);
+    return json({
+      status: 'ok',
+      room: { id: room.id, name: room.name },
+      asset_id: assetId,
+      name: result.asset.name,
+      size: result.asset.size,
+      sha256: result.asset.sha256,
+      path: result.path,
+      hint: '文件已下载到扩展私有缓存目录（sha256 已校验），只能只读查看；是否复制到工作区由本机用户决定。',
+    });
+  }
+}
+
+interface UnshareFileInput {
+  room?: string;
+  asset_id: string;
+}
+
+export class UnshareFileTool implements vscode.LanguageModelTool<UnshareFileInput> {
+  constructor(private readonly deps: ToolDeps) {}
+
+  async invoke(options: vscode.LanguageModelToolInvocationOptions<UnshareFileInput>): Promise<vscode.LanguageModelToolResult> {
+    const { store, assetHub } = this.deps;
+    const room = resolveJoinedRoom(store, options.input.room, '取消共享');
+    const assetId = String(options.input.asset_id ?? '').trim();
+    if (!assetId) {
+      throw new Error('请提供 asset_id（来自 talk2copilot_list_files）。');
+    }
+    await assetHub.revoke(room.id, assetId);
+    return json({
+      status: 'ok',
+      room: { id: room.id, name: room.name },
+      asset_id: assetId,
+      hint: '已取消共享：中继会删除该文件本体（同内容仍被其它资产引用时保留），房间成员之后不能再下载。',
     });
   }
 }
 
 interface ListColleaguesInput {
+  room?: string;
   include_offline?: boolean;
 }
 
@@ -569,39 +846,63 @@ export class ListColleaguesTool implements vscode.LanguageModelTool<ListColleagu
     const transport = getTransport();
     const includeOffline = options.input?.include_offline === true;
     const mine = store.config.identity.id;
-    // 指向本窗口自己的条目（id 或中继 id 命中自己）一律不出现在模型可见列表里
-    const configured = store.config.colleagues.filter(c => c.id !== mine && c.relayPeerId !== mine);
-    const enabledList = configured.filter(colleagueEnabled);
-    const colleagues = enabledList
-      .filter(c => includeOffline || (transport?.isOnline(c.id) ?? false))
-      .map(c => ({
-        id: c.id,
-        role: c.role,
-        scope: c.scope,
-        online: transport?.isOnline(c.id) ?? false,
-        profile_ready: store.hasPeerProfile(c),
-        // 设备类型：mobile = 用户本人的手机（人工终端），不能派发写任务、也不应期待 AI 自动回复
-        device_type: c.kind ?? 'extension',
-        // 我已获该同事授权（对方用户在其卡片上开了「可执行」）：可以给它派发写任务
-        task_authorized: store.getGrantedBy().includes(c.id),
-      }));
-    const note = colleagues.length > 0
-      ? undefined
-      : configured.length === 0
-        ? '当前没有可用沟通方：连上中继后，在线设备会被自动登记到列表中。'
-        : enabledList.length === 0
-          ? '当前所有沟通方都已被停用，如需使用请在 Copilot2Copilot 配置界面启用。'
-          : '当前没有在线的 Copilot（离线条目默认不列出；如需查看全部已配置条目，可传 include_offline=true）。';
+    const targetRoom = options.input?.room
+      ? resolveJoinedRoom(store, options.input.room, '查看成员')
+      : undefined;
+    const joined = targetRoom
+      ? [targetRoom]
+      : store.getRooms().filter(room => room.joined);
+    const memberRooms = new Map<string, string[]>();
+    for (const room of joined) {
+      for (const member of room.members ?? []) {
+        const list = memberRooms.get(member);
+        if (list) {
+          list.push(room.name);
+        } else {
+          memberRooms.set(member, [room.name]);
+        }
+      }
+    }
+    const colleagues = [...memberRooms.entries()]
+      .filter(([id]) => {
+        if (id === mine) {
+          return false;
+        }
+        const profile = store.findColleague(id);
+        // 已停用的成员不进入模型可见列表；未被本地登记的新成员仍保留（中继已校验房间 membership）
+        return !profile || colleagueEnabled(profile);
+      })
+      .map(([id, roomNames]) => {
+        const profile = store.findColleague(id);
+        const online = transport?.isOnline(id) ?? false;
+        return {
+          id,
+          role: profile?.role ?? '',
+          scope: profile?.scope ?? '',
+          rooms: roomNames,
+          online,
+          profile_ready: profile ? store.hasPeerProfile(profile) : false,
+          device_type: profile?.kind ?? 'extension',
+          availability: profile?.availability ?? 'manual',
+          task_authorized: store.getGrantedBy().includes(id),
+        };
+      })
+      .filter(item => includeOffline || item.online)
+      .sort((a, b) => a.id.localeCompare(b.id));
     return json({
-      mode: '中继',
-      my_id: store.config.identity.id,
+      mode: '房间',
+      my_id: mine,
+      rooms: joined.map(room => ({ id: room.id, name: room.name, member_count: room.memberCount })),
       colleagues,
-      ...(note ? { note } : {}),
+      note: colleagues.length > 0
+        ? '沟通以房间为可见域：@ 谁，谁就必须回复；没有 @ 的消息是通知类，不产生待回复。'
+        : '当前房间里没有可列出的成员。请确认已加入房间，或传 include_offline=true 查看离线成员。',
     });
   }
 }
 
 interface InboxInput {
+  room?: string;
   unread_only?: boolean;
 }
 
@@ -610,42 +911,49 @@ export class ListInboxTool implements vscode.LanguageModelTool<InboxInput> {
 
   async invoke(options: vscode.LanguageModelToolInvocationOptions<InboxInput>): Promise<vscode.LanguageModelToolResult> {
     const { store } = this.deps;
+    const mine = store.config.identity.id;
     const unreadOnly = options.input.unread_only === true;
-    // 收件箱同时覆盖两个方向：同事发来的消息（in），以及我们发出、对方已回复/尚未回复的记录（out）。
-    // 回复在历史上挂在「发出记录」上（不会产生新的 in 条目），只列 in 会让纯问答场景永远是空的。
-    const rows = store
-      .listMessages(50)
-      .filter(item => !unreadOnly || !item.done)
-      .slice(0, 20)
-      .map(item => (item.direction === 'in'
-        ? {
-          request_id: item.id,
-          kind: 'received',
-          from: item.peerId,
-          text: truncate(item.text, 2000),
-          has_snippet: Boolean(item.snippet),
-          replied: item.done,
-          time: new Date(item.ts).toLocaleString(),
-          file: item.file
-            ? { name: item.file.name, size: item.file.size, sha256: item.file.sha256, saved_path: item.file.path }
-            : undefined,
-        }
-        : {
-          request_id: item.id,
-          kind: item.done ? 'reply' : 'pending',
-          to: item.peerId,
-          question: truncate(item.text, 300),
-          ...(item.done ? { reply: truncate(item.replyText ?? '', 2000) } : {}),
-          time: new Date(item.ts).toLocaleString(),
-          file: item.file
-            ? { name: item.file.name, size: item.file.size, sha256: item.file.sha256, source_path: item.file.path }
-            : undefined,
-        }));
+    const targetRoom = options.input.room
+      ? resolveJoinedRoom(store, options.input.room, '查看收件箱')
+      : undefined;
+    const joined = targetRoom
+      ? [targetRoom]
+      : store.getRooms().filter(room => room.joined);
+    const rooms = joined
+      .filter(room => !unreadOnly || (room.unread ?? 0) > 0)
+      .map(room => {
+        // 已读游标来自中继（room.readSeq）；store.getCursors() 是“已同步”游标，不能用来判断未读
+        const cursor = room.readSeq ?? 0;
+        const messages = store.messagesForRoom(room.id, 50)
+          .filter(msg => !unreadOnly || (msg.seq > cursor && msg.from !== mine))
+          .slice(-20)
+          .map(msg => ({
+            request_id: msg.id,
+            seq: msg.seq,
+            from: msg.from,
+            text: truncate(msg.text, 2000),
+            has_snippet: Boolean(msg.snippet),
+            mentions: msg.mentions ?? [],
+            mentions_me: (msg.mentions ?? []).includes(mine),
+            reply_to: msg.replyTo,
+            kind: msg.kind,
+            is_mine: msg.from === mine,
+            time: new Date(msg.ts).toLocaleString(),
+          }));
+        return {
+          room: { id: room.id, name: room.name },
+          unread: room.unread ?? 0,
+          must_reply: room.mustReply ?? 0,
+          awaiting: room.awaiting ?? 0,
+          last_message: room.lastMessage,
+          messages,
+        };
+      });
     return json({
       unread_only: unreadOnly,
-      count: rows.length,
-      note: 'kind=received 为同事发来的消息；kind=reply 为你发出且已收到回复；kind=pending 为你发出、对方尚未回复。',
-      messages: rows,
+      count: rooms.length,
+      note: '房间是唯一会话单位：must_reply = 我被 @ 且还没回复；awaiting = 我发出的 @ 还有成员未回复；文件共享事件不产生待回复。',
+      rooms,
     });
   }
 }
@@ -959,6 +1267,9 @@ export function registerTools(context: vscode.ExtensionContext, deps: ToolDeps):
     vscode.lm.registerTool('talk2copilot_reply_message', new ReplyMessageTool(deps)),
     vscode.lm.registerTool('talk2copilot_list_inbox', new ListInboxTool(deps)),
     vscode.lm.registerTool('talk2copilot_send_file', new SendFileTool(deps)),
+    vscode.lm.registerTool('talk2copilot_list_files', new ListFilesTool(deps)),
+    vscode.lm.registerTool('talk2copilot_get_file', new GetFileTool(deps)),
+    vscode.lm.registerTool('talk2copilot_unshare_file', new UnshareFileTool(deps)),
     vscode.lm.registerTool('talk2copilot_query_memory', new QueryMemoryTool(deps)),
     vscode.lm.registerTool('talk2copilot_remember', new RememberMemoryTool(deps)),
     vscode.lm.registerTool('talk2copilot_update_memory', new UpdateMemoryTool(deps)),

@@ -30,8 +30,8 @@ export function BehaviorPage({ snap }: { snap: Snapshot }) {
           />
         </label>
         <Hint>
-          同事消息是否<strong>自动</strong>交给本机 Copilot 由顶部「无人值守」开关决定：<strong>默认关闭</strong>，
-          此时消息只进收件箱（可逐条「交给 Copilot」）；打开后才自动注入对话。改动后需点右上角「保存并应用」。
+          只有 <strong>@我</strong> 的消息与对我的回复会触发自动处理，由顶部「无人值守」开关决定：<strong>默认关闭</strong>，
+          此时消息只进房间时间线（可逐条「交给 Copilot」）；打开后才自动注入对话。改动后需点右上角「保存并应用」。
         </Hint>
         <label class="row" title="写任务开始 / 结束时用系统通知提醒（关闭只是静音，留痕不受影响）">
           <input
@@ -41,17 +41,9 @@ export function BehaviorPage({ snap }: { snap: Snapshot }) {
           />
           写任务开始 / 结束时发系统通知
         </label>
-        <label class="row" title="人工终端指设备类型为「手机」的同事（你本人的手机）。开启时它派发的写任务无需逐人授权；关闭后与普通同事一致">
-          <input
-            type="checkbox"
-            checked={snap.state?.config.behavior.trustMobileWrite !== false}
-            onChange={e => post({ type: 'setTrustMobileWrite', value: e.currentTarget.checked })}
-          />
-          默认信任我的手机（人工终端）派发的写任务
-        </label>
         <Hint>
-          手机是以 <code>kind=mobile</code> 接入的人工终端：默认允许它派发写任务（仍受《通信约定（读写版）》的红线约束）。
-          该信任只对<strong>同房间</strong>且以手机类型接入的设备生效；不需要时可在上面关闭。
+          房间消息里被 <code>@</code> 的成员必须回复；没有 @ 的消息是通知类，不产生待回复。
+          写任务必须恰好 @ 一位成员，且对方需在「成员」页打开「可执行」。
         </Hint>
       </Section>
 
@@ -59,7 +51,7 @@ export function BehaviorPage({ snap }: { snap: Snapshot }) {
         <div class="row-wrap">
           <button onClick={() => post({ type: 'cancelAllExecGrants' })}>取消所有写授权</button>
         </div>
-        <Hint>取消后，普通同事都只能进行只读问答；需要重新授权时到「Copilot 列表」逐人打开「可执行」。人工终端（手机）由上面的默认信任决定，不受此按钮影响。</Hint>
+        <Hint>取消后，普通同事都只能进行只读问答；需要重新授权时到「成员」页逐人打开「可执行」。</Hint>
         <div class="row-wrap">
           <button onClick={() => post({ type: 'saveTemplate' })}>把当前角色 / 负责内容存为模板</button>
         </div>

@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
-import { AdminDevice, ClientKind, ColleagueProfile, RoomCategory, RoomSummary } from './protocol';
+import { AdminDevice, ClientKind, ColleagueProfile, RoomCategory, RoomMessage, RoomSummary } from './protocol';
 import { log } from './logger';
 
 export interface ColleagueConfig {
@@ -12,7 +12,7 @@ export interface ColleagueConfig {
   role: string;
   scope: string;
   /**
-   * 设备类型（中继下发）：extension=VS Code 扩展、dsh=DeepSeek Harness、mobile=本人手机（人工终端）。
+   * 设备类型（中继下发）：extension = VS Code 扩展、dsh = DeepSeek Harness。
    * 历史条目没有该字段，按 extension 处理。
    */
   kind?: ClientKind;
@@ -20,6 +20,8 @@ export interface ColleagueConfig {
   relayPeerId: string;
   /** 允许该同事对我执行写操作（本地显式授权，默认关；变更后上报中继） */
   allowExec?: boolean;
+  /** 中继下发的可用性：auto = 无人值守开；manual = 只进收件箱等人工处理 */
+  availability?: 'auto' | 'manual';
   /** 停用后不参与工具层与自动注入；缺省视为启用 */
   enabled?: boolean;
 }
@@ -79,43 +81,12 @@ export interface AppConfig {
     unattended?: boolean;
     /** 写任务开始 / 结束时是否发系统通知（默认开；静音只影响通知，留痕不受影响） */
     notify?: boolean;
-    /**
-     * 默认信任人工终端（kind=mobile，即用户本人的手机）派发的写任务，无需逐人打开「可执行」。
-     * 默认开；关闭后与普通同事一致，需要显式授权。
-     */
-    trustMobileWrite?: boolean;
   };
   colleagues: ColleagueConfig[];
 }
 
-/** 文件通道：本条历史记录关联的文件 */
-export interface HistoryFile {
-  name: string;
-  size: number;
-  sha256: string;
-  /** in：本机落盘路径；out：本机源文件路径 */
-  path: string;
-}
-
-/** 一条历史消息：direction=in 为收到，out 为发出 */
-export interface HistoryItem {
-  id: string;
-  direction: 'in' | 'out';
-  peerId: string;
-  text: string;
-  snippet?: string;
-  snippetLanguage?: string;
-  /** message 的意图标记（收到/发出时记下，用于收件箱区分问答与写任务） */
-  intent?: 'ask' | 'task';
-  ts: number;
-  /** in：是否已回复；out：是否已收到回复 */
-  done: boolean;
-  /** out：用户手动取消了这条还没发出的排队消息 */
-  canceled?: boolean;
-  replyText?: string;
-  /** 通过文件通道交接的文件（此时 id = 该次传输编号） */
-  file?: HistoryFile;
-}
+/** 本地房间消息缓存：中继是权威，这里只是当前窗口的渲染缓存 */
+export type CachedMessage = RoomMessage;
 
 function defaultConfig(): AppConfig {
   const user = os.userInfo().username || 'me';
@@ -123,7 +94,7 @@ function defaultConfig(): AppConfig {
     identity: { id: user, role: '', scope: '' },
     relay: { url: '', autoConnect: true },
     relays: [],
-    behavior: { waitTimeoutSec: 90, historyLimit: 200, unattended: false, notify: true, trustMobileWrite: true },
+    behavior: { waitTimeoutSec: 90, historyLimit: 200, unattended: false, notify: true },
     colleagues: [],
   };
 }
@@ -152,15 +123,14 @@ function normalize(raw: Partial<AppConfig>): AppConfig {
       // 显式布尔化，容忍旧配置缺少该字段
       unattended: raw.behavior?.unattended === true,
       notify: raw.behavior?.notify !== false,
-      // 人工终端默认信任写任务：缺省视为开启（用户本人手机）
-      trustMobileWrite: raw.behavior?.trustMobileWrite !== false,
     },
     colleagues: Array.isArray(raw.colleagues)
       ? raw.colleagues.map(c => ({
         id: String(c?.id ?? ''),
         role: String(c?.role ?? ''),
         scope: String(c?.scope ?? ''),
-        ...(c?.kind === 'mobile' || c?.kind === 'dsh' ? { kind: c.kind } : {}),
+        ...(c?.kind === 'dsh' ? { kind: c.kind as ClientKind } : {}),
+        ...(c?.availability === 'auto' || c?.availability === 'manual' ? { availability: c.availability } : {}),
         relayPeerId: String(c?.relayPeerId ?? ''),
         allowExec: c?.allowExec === true,
         enabled: c?.enabled !== false,
@@ -185,7 +155,9 @@ export class Store {
   private readonly configPath: string;
   private readonly historyPath: string;
   private cfg: AppConfig;
-  private items: HistoryItem[] = [];
+  private items: CachedMessage[] = [];
+  /** 已同步游标：roomId → 最后一个已拉取的 seq（本地缓存；中继仍是权威） */
+  private cursors: Record<string, number> = {};
   private wsIdentity: WorkspaceIdentity = {};
   /** 房间列表（中继下发的可见域摘要）：仅内存缓存，连上后由中继下发 */
   private rooms: RoomSummary[] = [];
@@ -199,7 +171,7 @@ export class Store {
   private adminVerified = false;
   private adminTokenSet = false;
   /** 中继运行版本与协议号：连接成功后从 /healthz 获取，供界面展示 */
-  private relayInfo: { version: string; protocol: number } = { version: '', protocol: 0 };
+  private relayInfo: { version: string; protocol: string } = { version: '', protocol: '' };
   /** 本扩展版本：连接时上报，中继按它做版本门禁 */
   readonly extensionVersion: string;
 
@@ -213,7 +185,9 @@ export class Store {
     this.configPath = path.join(dir, 'config.json');
     this.historyPath = path.join(dir, 'history.json');
     this.cfg = this.readConfig();
-    this.items = this.readHistory();
+    const history = this.readHistory();
+    this.items = history.items;
+    this.cursors = history.cursors;
     const stored = context.workspaceState.get<WorkspaceIdentity>('talk2copilot.identity');
     if (stored) {
       this.wsIdentity = stored;
@@ -243,12 +217,29 @@ export class Store {
     }
   }
 
-  private readHistory(): HistoryItem[] {
+  private readHistory(): { items: CachedMessage[]; cursors: Record<string, number> } {
     try {
-      const raw = JSON.parse(fs.readFileSync(this.historyPath, 'utf8')) as HistoryItem[];
-      return Array.isArray(raw) ? raw : [];
+      const raw = JSON.parse(fs.readFileSync(this.historyPath, 'utf8')) as unknown;
+      // 新格式：{ version, messages, cursors }；旧格式是 HistoryItem[]，直接忽略（中继会重新下发）
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const data = raw as { messages?: unknown; cursors?: unknown };
+        const messages = Array.isArray(data.messages)
+          ? (data.messages as CachedMessage[]).filter(item => item && typeof item.id === 'string' && typeof item.roomId === 'string')
+              .sort((a, b) => a.seq - b.seq)
+          : [];
+        const cursors: Record<string, number> = {};
+        if (data.cursors && typeof data.cursors === 'object') {
+          for (const [roomId, seq] of Object.entries(data.cursors as Record<string, unknown>)) {
+            if (typeof roomId === 'string' && Number.isFinite(Number(seq))) {
+              cursors[roomId] = Number(seq);
+            }
+          }
+        }
+        return { items: messages, cursors };
+      }
+      return { items: [], cursors: {} };
     } catch {
-      return [];
+      return { items: [], cursors: {} };
     }
   }
 
@@ -339,17 +330,27 @@ export class Store {
 
   /** 收到带 profile 的消息时更新联系人档案；未登记的对方自动登记（可信内网） */
   async applyPeerProfile(profile: ColleagueProfile, peerId: string): Promise<boolean> {
+    const availability = profile.availability === 'auto' || profile.availability === 'manual' ? profile.availability : undefined;
     const idx = this.cfg.colleagues.findIndex(c => c.id === peerId || c.relayPeerId === peerId);
     if (idx < 0) {
-      this.cfg.colleagues.push({ id: peerId, role: profile.role, scope: profile.scope, relayPeerId: peerId, ...(profile.kind ? { kind: profile.kind } : {}) });
+      this.cfg.colleagues.push({
+        id: peerId, role: profile.role, scope: profile.scope, relayPeerId: peerId,
+        ...(profile.kind ? { kind: profile.kind } : {}),
+        ...(availability ? { availability } : {}),
+      });
       await this.updateConfig(this.cfg);
       return true;
     }
     const c = this.cfg.colleagues[idx];
-    if (c.role === profile.role && c.scope === profile.scope && c.kind === profile.kind) {
+    if (c.role === profile.role && c.scope === profile.scope && c.kind === profile.kind
+      && (availability === undefined || c.availability === availability)) {
       return false;
     }
-    this.cfg.colleagues[idx] = { ...c, role: profile.role, scope: profile.scope, ...(profile.kind ? { kind: profile.kind } : {}) };
+    this.cfg.colleagues[idx] = {
+      ...c, role: profile.role, scope: profile.scope,
+      ...(profile.kind ? { kind: profile.kind } : {}),
+      ...(availability ? { availability } : {}),
+    };
     await this.updateConfig(this.cfg);
     return true;
   }
@@ -406,21 +407,31 @@ export class Store {
       }
       const role = (typeof profile.role === 'string' ? profile.role : '').slice(0, 200);
       const scope = (typeof profile.scope === 'string' ? profile.scope : '').slice(0, 200);
-      // 旧中继不下发 kind：保持本地已有值，不要被清空
+      // 旧中继不下发 kind / availability：保持本地已有值，不要被清空
       const kind = profile.kind;
+      const availability = profile.availability === 'auto' || profile.availability === 'manual' ? profile.availability : undefined;
       const idx = this.cfg.colleagues.findIndex(c => c.id === id || c.relayPeerId === id);
       if (idx < 0) {
-        this.cfg.colleagues.push({ id, role, scope, relayPeerId: id, enabled: true, ...(kind ? { kind } : {}) });
+        this.cfg.colleagues.push({
+          id, role, scope, relayPeerId: id, enabled: true,
+          ...(kind ? { kind } : {}),
+          ...(availability ? { availability } : {}),
+        });
         changed = true;
         continue;
       }
       const c = this.cfg.colleagues[idx];
       // 目录以 id 为准：顺手把历史脏值（relayPeerId 与 id 不一致）归一到 id——
       // 该字段在界面上已不可编辑，不归一的话这类条目会永远被判离线
-      if (c.role === role && c.scope === scope && c.relayPeerId === id && c.kind === kind) {
+      if (c.role === role && c.scope === scope && c.relayPeerId === id && c.kind === kind
+        && (availability === undefined || c.availability === availability)) {
         continue;
       }
-      this.cfg.colleagues[idx] = { ...c, role, scope, relayPeerId: id, ...(kind ? { kind } : {}) };
+      this.cfg.colleagues[idx] = {
+        ...c, role, scope, relayPeerId: id,
+        ...(kind ? { kind } : {}),
+        ...(availability ? { availability } : {}),
+      };
       changed = true;
     }
     if (changed) {
@@ -439,25 +450,9 @@ export class Store {
     await this.updateConfig(this.cfg);
   }
 
-  /**
-   * 该同事派来的写任务是否应执行：显式授权，或对方是人工终端（手机）且默认信任开启。
-   * 人工终端即用户本人设备，默认获得写权限；可见性由中继的房间校验保证（只能收到同房间设备的消息）。
-   */
+  /** 该同事派来的写任务是否应执行：必须在「Copilot 列表」里显式打开「可执行」 */
   canExecFrom(colleague: ColleagueConfig | undefined): boolean {
-    if (!colleague) {
-      return false;
-    }
-    return colleague.allowExec === true
-      || (this.cfg.behavior.trustMobileWrite !== false && colleague.kind === 'mobile');
-  }
-
-  /** 默认信任人工终端写任务（手机）：关闭后手机与普通同事一致，需要逐人授权 */
-  async setTrustMobileWrite(value: boolean): Promise<void> {
-    if ((this.cfg.behavior.trustMobileWrite !== false) === value) {
-      return;
-    }
-    this.cfg.behavior = { ...this.cfg.behavior, trustMobileWrite: value };
-    await this.updateConfig(this.cfg);
+    return colleague?.allowExec === true;
   }
 
   /** 允许 / 禁止某位同事对我执行写操作（本地显式授权，默认关） */
@@ -541,57 +536,110 @@ export class Store {
     return Boolean(colleague.role.trim() && colleague.scope.trim());
   }
 
-  async appendMessage(item: HistoryItem): Promise<void> {
-    this.items.push(item);
-    const limit = Math.max(this.cfg.behavior.historyLimit, 20);
-    if (this.items.length > limit) {
-      this.items = this.items.slice(-limit);
-    }
-    this.persistHistory();
-    this.changeEmitter.fire();
-  }
-
-  async markDone(id: string, replyText?: string): Promise<void> {
-    const item = this.items.find(i => i.id === id);
-    if (!item) {
+  /** 合并中继下发的消息（按 id 去重）；本地只是缓存，中继日志才是权威 */
+  async upsertMessages(list: CachedMessage[]): Promise<void> {
+    if (list.length === 0) {
       return;
     }
-    item.done = true;
-    if (replyText !== undefined) {
-      item.replyText = replyText;
+    const byId = new Map(this.items.map(item => [item.id, item]));
+    for (const item of list) {
+      if (!item || typeof item.id !== 'string' || !item.id || typeof item.roomId !== 'string') {
+        continue;
+      }
+      byId.set(item.id, item);
     }
+    this.items = [...byId.values()].sort((a, b) => a.ts - b.ts);
+    this.trimCache();
     this.persistHistory();
     this.changeEmitter.fire();
   }
 
-  /** 用户取消了这条还没发出的排队消息：标记一下，界面显示「已取消（未送达）」 */
-  async markCanceled(id: string): Promise<void> {
-    const item = this.items.find(i => i.id === id);
-    if (!item || item.canceled) {
+  async appendMessage(item: CachedMessage): Promise<void> {
+    await this.upsertMessages([item]);
+  }
+
+  findMessage(id: string): CachedMessage | undefined {
+    return this.items.find(item => item.id === id);
+  }
+
+  /** 全量缓存（按时间升序），供界面与工具使用 */
+  listMessages(limit = 200): CachedMessage[] {
+    return this.items.slice(-limit);
+  }
+
+  /** 某个房间的缓存消息（按 seq 升序） */
+  messagesForRoom(roomId: string, limit = 200): CachedMessage[] {
+    return this.items
+      .filter(item => item.roomId === roomId)
+      .sort((a, b) => a.seq - b.seq)
+      .slice(-limit);
+  }
+
+  /** 已同步游标快照：中继同步时使用 */
+  getCursors(): Record<string, number> {
+    return { ...this.cursors };
+  }
+
+  setCursor(roomId: string, seq: number): void {
+    if (typeof roomId !== 'string' || !roomId) {
       return;
     }
-    item.canceled = true;
-    this.persistHistory();
-    this.changeEmitter.fire();
-  }
-
-  findMessage(id: string): HistoryItem | undefined {
-    return this.items.find(i => i.id === id);
-  }
-
-  listMessages(limit = 100): HistoryItem[] {
-    return this.items.slice(-limit).reverse();
+    const next = Math.max(this.cursors[roomId] || 0, Number(seq) || 0);
+    if (next !== this.cursors[roomId]) {
+      this.cursors[roomId] = next;
+      this.persistHistory();
+    }
   }
 
   async clearMessages(): Promise<void> {
     this.items = [];
+    this.cursors = {};
     this.persistHistory();
     this.changeEmitter.fire();
   }
 
+  /** 只清空某个房间的缓存与同步游标（中继通知消息被 purge，或同步发现序号回退时使用） */
+  async clearRoomMessages(roomId: string): Promise<void> {
+    if (!roomId) {
+      return;
+    }
+    const before = this.items.length;
+    const hadCursor = this.cursors[roomId] !== undefined;
+    this.items = this.items.filter(item => item.roomId !== roomId);
+    delete this.cursors[roomId];
+    if (this.items.length !== before || hadCursor) {
+      this.persistHistory();
+      this.changeEmitter.fire();
+    }
+  }
+
+  /** 每个房间只留最近 historyLimit 条，避免本地缓存无限增长（中继仍永久保留） */
+  private trimCache(): void {
+    const limit = Math.max(this.cfg.behavior.historyLimit, 20);
+    const byRoom = new Map<string, CachedMessage[]>();
+    for (const item of this.items) {
+      const rows = byRoom.get(item.roomId);
+      if (rows) {
+        rows.push(item);
+      } else {
+        byRoom.set(item.roomId, [item]);
+      }
+    }
+    const kept: CachedMessage[] = [];
+    for (const rows of byRoom.values()) {
+      rows.sort((a, b) => a.seq - b.seq);
+      kept.push(...rows.slice(-limit));
+    }
+    this.items = kept.sort((a, b) => a.ts - b.ts);
+  }
+
   private persistHistory(): void {
     try {
-      fs.writeFileSync(this.historyPath, JSON.stringify(this.items, null, 2), 'utf8');
+      fs.writeFileSync(this.historyPath, JSON.stringify({
+        version: 1,
+        messages: this.items,
+        cursors: this.cursors,
+      }, null, 2), 'utf8');
     } catch {
       // 历史写入失败不影响主流程
     }
@@ -746,11 +794,11 @@ export class Store {
     this.changeEmitter.fire();
   }
 
-  getRelayInfo(): { version: string; protocol: number } {
+  getRelayInfo(): { version: string; protocol: string } {
     return this.relayInfo;
   }
 
-  setRelayInfo(version: string, protocol: number): void {
+  setRelayInfo(version: string, protocol: string): void {
     this.relayInfo = { version, protocol };
     this.changeEmitter.fire();
   }

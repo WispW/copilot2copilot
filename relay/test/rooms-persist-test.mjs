@@ -226,7 +226,10 @@ try {
   const carol2 = await connect('carol');
   const carolView = await roomView(carol2, roomId);
   assert.equal(carolView.joined, true, '离线成员的成员关系应保留');
-  carol2.send(JSON.stringify({ v: 1, kind: 'message', id: 'm-persist-1', from: 'carol', to: 'alice', ts: Date.now(), text: 'hello-after-restart' }));
+  carol2.send(JSON.stringify({
+    v: 1, kind: 'message', id: 'm-persist-1', from: 'carol', to: 'server', roomId, ts: Date.now(),
+    text: 'hello-after-restart',
+  }));
   await waitFor(alice2, env => env.kind === 'message' && env.text === 'hello-after-restart', '同房间消息');
   ok('重启后成员关系生效：同房间仍可通信');
 

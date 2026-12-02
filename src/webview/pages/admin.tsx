@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'preact/hooks';
 import { Chip, ConfirmButton, Hint, Section } from '../components';
-import { post } from '../api';
+import { onAdminContent, post } from '../api';
+import type { PanelAdminContentMessage } from '../../panelTypes';
 import type { Snapshot } from '../state';
 import type { TabId } from '../app';
 import { AdminMemorySection } from './adminMemory';
@@ -7,13 +9,15 @@ import { AdminMemorySection } from './adminMemory';
 /** 设备类型标签：中继按握手头 x-client-kind 标注，旧客户端缺省为 extension */
 function deviceKindLabel(kind?: string): string {
   switch (kind) {
-    case 'mobile': return '手机';
     case 'dsh': return 'DSH';
     default: return '扩展';
   }
 }
 
 export function AdminPage({ snap, onGoto }: { snap: Snapshot; onGoto(tab: TabId): void }) {
+  const [contentRoom, setContentRoom] = useState('');
+  const [content, setContent] = useState<PanelAdminContentMessage | undefined>(undefined);
+  useEffect(() => onAdminContent(msg => setContent(msg)), []);
   const state = snap.state;
   if (!state) {
     return null;
@@ -50,12 +54,85 @@ export function AdminPage({ snap, onGoto }: { snap: Snapshot; onGoto(tab: TabId)
         {admin.verified && (
           <Hint>
             管理权限已生效{relay.version ? `（中继版本 ${relay.version}，协议 ${relay.protocol}）` : ''}。
-            本页设备列表不受房间限制（供管理使用），但你的通信与 Copilot 列表仍受房间约束。
+            本页设备列表不受房间限制（供管理使用），但你的通信与成员列表仍受房间约束。管理员可读取所有房间的消息与共享文件、清理消息/资产、解散房间（解散即清除该房间全部数据）。
           </Hint>
         )}
       </Section>
 
       <AdminMemorySection snap={snap} />
+
+      <Section title="房间内容（管理员）">
+        <Hint>
+          管理员拥有全部权限：可读取任意房间的消息与共享文件，也可清理。解散房间会连同该房间的消息与文件一起清除。
+        </Hint>
+        <div class="row-wrap">
+          <select value={contentRoom} onChange={e => setContentRoom(e.currentTarget.value)}>
+            <option value="">选择房间…</option>
+            {state.rooms.map(room => <option key={room.id} value={room.id}>{room.name}</option>)}
+          </select>
+          <button
+            class="small"
+            disabled={!contentRoom}
+            onClick={() => post({ type: 'adminOp', op: 'room-messages', payload: { roomId: contentRoom } })}
+          >查看消息</button>
+          <button
+            class="small"
+            disabled={!contentRoom}
+            onClick={() => post({ type: 'adminOp', op: 'room-assets', payload: { roomId: contentRoom } })}
+          >查看文件</button>
+          {contentRoom && (
+            <ConfirmButton
+              label="清空该房间消息"
+              confirmLabel="确认清空消息？"
+              danger
+              onConfirm={() => post({ type: 'adminOp', op: 'messages-purge', payload: { roomId: contentRoom } })}
+            />
+          )}
+        </div>
+        {content?.error && <p class="hint">加载失败：{content.error}</p>}
+        {content?.messages && (
+          <div class="chat">
+            {content.messages.length === 0 && <p class="hint">该房间没有消息。</p>}
+            {content.messages.slice(-30).map(msg => (
+              <div class="chat-row in" key={msg.id}>
+                <div class="bubble in">
+                  <div class="bubble-meta">
+                    <b>{msg.from}</b>
+                    <span>#{msg.seq}</span>
+                    <span>{new Date(msg.ts).toLocaleString()}</span>
+                    <span class="bubble-id">{msg.id}</span>
+                  </div>
+                  <div class="bubble-text">{msg.text || '（空）'}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {content?.assets && (
+          <div>
+            {content.assets.length === 0 && <p class="hint">该房间没有共享文件。</p>}
+            {content.assets.map(asset => (
+              <div class="peer-card" key={asset.assetId}>
+                <div class="row-wrap">
+                  <b>{asset.name}</b>
+                  <span class="hint">{asset.size} 字节 · 上传者 {asset.owner}</span>
+                  {asset.revoked && <span class="badge danger">已取消共享</span>}
+                  <span class="grow"></span>
+                  {!asset.revoked && (
+                    <ConfirmButton
+                      label="清理文件"
+                      confirmLabel="确认清理？"
+                      danger
+                      onConfirm={() => post({ type: 'adminOp', op: 'asset-purge', payload: { assetId: asset.assetId } })}
+                    />
+                  )}
+                </div>
+                <div class="hint">asset_id: {asset.assetId}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
 
       <Section title="在线设备">
         <Hint>「移出」把该设备从<strong>指定房间</strong>踢出；「踢出中继 / 封禁」是设备级操作，均需再点一次确认。</Hint>
@@ -65,7 +142,6 @@ export function AdminPage({ snap, onGoto }: { snap: Snapshot; onGoto(tab: TabId)
             <div class="peer-head">
               <b>{device.id}</b>
               <span class="hint">{deviceKindLabel(device.kind)} {device.version}</span>
-              {device.kind === 'mobile' && <span class="badge">人工终端</span>}
               {device.admin && <span class="hint">管理员</span>}
               <span class="grow"></span>
               <ConfirmButton

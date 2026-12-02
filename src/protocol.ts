@@ -1,35 +1,25 @@
 /**
- * 双端共享的消息协议：扩展 ↔ 中继 ↔ 扩展。
- * relay/server.js 直接按同样的字段路由（不校验 kind），改动本文件时需同步中继。
+ * 双端共享的消息协议：扩展 / DSH ↔ 中继。
+ * 中继是房间消息、待回复、共享文件与在线状态的权威；客户端只发请求、渲染缓存。
+ * relay/server.js 直接按同样的字段处理，改动本文件时需同步中继。
  */
 
 /**
- * 协议版本：v7 新增客户端类型（extension / dsh / mobile）——中继据此标注设备、
- * 拒绝对人工终端（mobile）派发写任务，并对非扩展客户端改按协议号门禁；
- * v6 记忆严格按房间隔离，中继新增 memory-event 变更下发；
- * v5 新增信任授权（成员上报"我授权谁对我执行写操作"，中继下发"我被谁授权"）；
- * v4 新增房间共享记忆（成员 query/remember/update/delete/restore，管理员 memory-*）；
- * v3 起房间由中继管理员统一维护并落盘。中继按扩展版本号做接入门禁（本文件改动时需同步 relay/server.js）
+ * 协议版本 = 扩展版本号（握手头 x-client-version，-testN 归一化）。
+ * 不再维护独立的协议号：中继、扩展、DSH 必须同版本接入。
  */
-export const PROTOCOL_VERSION = 7;
+export const PROTOCOL_VERSION = '2026.11.12';
 
-/** 文件通道：单个文件大小上限与分块大小（512 KiB 经 base64 约 683 KiB，低于中继 2 MiB 的单帧上限） */
-export const FILE_MAX_BYTES = 64 * 1024 * 1024;
-export const FILE_CHUNK_BYTES = 512 * 1024;
-
-/** 一次文件交接的元数据：接收端据此校验大小与 sha256 */
-export interface FileMeta {
-  name: string;
-  size: number;
-  sha256: string;
-}
+/** 房间共享资产：单个文件大小上限与上传/下载分块大小 */
+export const ASSET_MAX_BYTES = 64 * 1024 * 1024;
+export const ASSET_CHUNK_BYTES = 512 * 1024;
 
 /**
  * 设备类型（握手头 x-client-kind，缺省 extension）：
- * extension = VS Code 扩展（参与 AI 协作）、dsh = DeepSeek Harness、
- * mobile = 本人手机（人工终端：可见、可收发消息，但不承担 AI 答复、不接受写任务）。
+ * extension = VS Code 扩展、dsh = DeepSeek Harness。
+ * 手机端支持已移除，后续按房间时间线重构。
  */
-export type ClientKind = 'extension' | 'dsh' | 'mobile';
+export type ClientKind = 'extension' | 'dsh';
 
 /** 沟通方档案：角色 / 负责内容，用于双方 Copilot 相互理解 */
 export interface ColleagueProfile {
@@ -38,12 +28,13 @@ export interface ColleagueProfile {
   scope: string;
   /** 设备类型：由中继按连接握手标识下发；历史中继/旧客户端不带，按 extension 处理 */
   kind?: ClientKind;
+  /** auto = 无人值守开（收到 @ 自动处理）；manual = 只进收件箱等人工处理 */
+  availability?: 'auto' | 'manual';
 }
 
 /**
- * 房间公开摘要（中继下发，按接收者定制）。
- * 房间列表（名称 / 分类 / 人数 / 是否有密码）对所有设备可见，凭密码加入；
- * 房间是可见域：只有同房间成员能互相看到并通信。
+ * 房间摘要（中继下发，按接收者定制）。
+ * 房间 = 可见域 = 会话：消息对房间成员可见，@ 决定谁必须回复。
  * members 仅同房间成员与管理员可见；blocked（禁止再加入名单）与 bannedMembers 仅管理员可见。
  */
 export interface RoomSummary {
@@ -65,6 +56,62 @@ export interface RoomSummary {
   blocked?: string[];
   /** 成员中被中继封禁（设备级）的 id：仅管理员可见；封禁需管理员解除，这里只做标注 */
   bannedMembers?: string[];
+  /** 未读消息数（seq 大于本设备已读游标，且不是自己发的） */
+  unread?: number;
+  /** @我 且我还没回复的消息数 */
+  mustReply?: number;
+  /** 我发出、还有被 @ 成员未回复的消息数 */
+  awaiting?: number;
+  /** 本设备在该房间的已读游标（中继权威） */
+  readSeq?: number;
+  /** 房间内消息总数（永久保留；管理页统计用） */
+  messageCount?: number;
+  /** 房间内未撤销资产数 */
+  assetCount?: number;
+  /** 最近一条消息摘要（房间列表展示用，不含正文以外的隐私数据） */
+  lastMessage?: { id: string; seq: number; from: string; ts: number; kind: string; text: string };
+}
+
+/** 房间消息：中继分配 seq 与 ts，客户端按 seq 排序 */
+export interface RoomMessage {
+  id: string;
+  roomId: string;
+  seq: number;
+  ts: number;
+  from: string;
+  text: string;
+  snippet?: string;
+  snippetLanguage?: string;
+  intent?: 'ask' | 'task';
+  /** 被 @ 的成员 id：非空 = 这些成员必须回复；空/缺省 = 通知 */
+  mentions?: string[];
+  /** 回复哪条消息 */
+  replyTo?: string;
+  /** 引用的共享资产 id */
+  assetRefs?: string[];
+  kind: 'message' | 'asset-share' | 'asset-revoke' | 'system';
+}
+
+/** 房间共享资产：文件本体在中继，客户端按需下载 */
+export interface RoomAsset {
+  assetId: string;
+  roomId: string;
+  name: string;
+  size: number;
+  sha256: string;
+  owner: string;
+  createdAt: number;
+  messageId?: string;
+  revoked?: { by: string; at: number };
+}
+
+/** 单条消息的权威状态（wait_reply / 详情用） */
+export interface RoomMessageInfo {
+  message: RoomMessage;
+  /** 还没回复的被 @ 成员 */
+  pendingMembers: string[];
+  /** 已收到的回复（按 seq 升序） */
+  replies: RoomMessage[];
 }
 
 /** 房间分类：仅用于分组与排序，不承载任何权限；由中继管理员维护并随房间状态落盘 */
@@ -117,42 +164,48 @@ export interface AdminDevice {
   roomIds: string[];
 }
 
-export type MessageKind = 'hello' | 'message' | 'reply' | 'presence' | 'offline'
-  | 'file-offer' | 'file-chunk' | 'file-ack' | 'file-end' | 'file-done'
-  | 'room' | 'admin' | 'room-event' | 'memory' | 'memory-event' | 'trust' | 'error';
+export type MessageKind = 'hello' | 'message' | 'presence' | 'room' | 'admin'
+  | 'room-event' | 'memory' | 'memory-event' | 'trust' | 'error' | 'ack' | 'asset';
 
 export interface MessageEnvelope {
-  v: number;
+  /** 协议版本 = 扩展版本号（仅诊断；接入门禁看握手头） */
+  v: string;
   kind: MessageKind;
-  /** 消息唯一 id */
+  /** 消息唯一 id（客户端生成时同时作为幂等键） */
   id: string;
   from: string;
   to: string;
   ts: number;
-  /** hello：携带发送方档案，供对方自动更新联系人信息 */
+  /** 房间消息 / 房间控制面 / 资产操作：房间 id */
+  roomId?: string;
+  /** 房间消息：中继分配的房间内顺序号 */
+  seq?: number;
+  /** 房间消息的业务类型（信封 kind 恒为 message） */
+  messageKind?: 'message' | 'asset-share' | 'asset-revoke' | 'system';
+  /** 房间消息：被 @ 的成员 id；非空 = 这些成员必须回复，空/缺省 = 通知 */
+  mentions?: string[];
+  /** 房间消息：回复哪条消息 */
+  replyTo?: string;
+  /** 房间消息：引用的共享资产 id */
+  assetRefs?: string[];
+  /** hello：携带发送方档案（中继登记后下发） */
   profile?: ColleagueProfile;
-  /** message / reply：正文与可选代码片段；file-offer：随文件的附言 */
+  /** 房间消息：正文与可选代码片段 */
   text?: string;
   snippet?: string;
   snippetLanguage?: string;
   /**
-   * message：意图标记。'task' = 请求对方执行写操作（需对方已授权，未授权会被拒）；
-   * 缺省（含旧版本客户端）一律按 'ask'（只问信息）处理。
+   * 房间消息：意图标记。'task' = 请求被 @ 的那一位执行写操作
+   *（需对方已授权，未授权会被拒）；缺省一律按 'ask'（只问信息）处理。
    */
   intent?: 'ask' | 'task';
-  /** reply：被回复的消息 id */
-  requestId?: string;
   /** presence：中继广播的在线成员名单（仅由中继发往客户端） */
   peers?: string[];
-  /**
-   * presence：中继广播的在线档案目录（仅由中继发往客户端）。
-   * peers 仍是判定在线的依据；未上报档案的在线设备不会出现在这里。
-   */
+  /** presence：中继广播的在线档案目录（含 availability） */
   profiles?: ColleagueProfile[];
   /**
-   * 控制面（kind=room/admin）：操作名与请求/应答载荷。
-   * 请求由客户端发往 to='server'；中继的应答 id 与请求相同（用于关联），
-   * 载荷经 payload 回传（rooms / room / devices / bans 等）。
+   * 控制面（kind=room/admin/memory/trust/asset）：操作名与请求/应答载荷。
+   * 请求由客户端发往 to='server'；中继的应答 id 与请求相同（用于关联）。
    */
   op?: string;
   payload?: Record<string, unknown>;
@@ -163,20 +216,23 @@ export interface MessageEnvelope {
   categories?: RoomCategory[];
   /** error（中继拒收回执）：被拒的原消息 id */
   refId?: string;
-  /** 文件通道：一次交接的编号，同时用作收件箱中该条记录的 id */
-  transferId?: string;
-  /** file-offer：待传文件的元数据 */
-  file?: FileMeta;
-  /** file-chunk：块序号（从 0 起）；file-ack：被确认的块序号，-1 表示对 offer 的应答 */
-  seq?: number;
-  /** file-chunk：块的 base64 内容 */
-  data?: string;
-  /** file-ack / file-done / 控制面应答（room/admin）：是否成功 */
+  /** ack：发送回执 */
   ok?: boolean;
+  deliveredTo?: string[];
+  offlineMembers?: string[];
   /** 失败原因（ok=false 时） */
   reason?: string;
-  /** file-done：接收端实际落盘的文件名（重名时可能与原名不同） */
-  savedName?: string;
+  /** asset：当前操作的资产 id */
+  assetId?: string;
+  /** asset：文件元数据 */
+  file?: { name: string; size: number; sha256: string };
+  /** asset：上传/下载分块内容（base64）与偏移 */
+  data?: string;
+  offset?: number;
+  /** room-event / memory-event 附加定位信息 */
+  entryId?: string;
+  revision?: number;
+  by?: string;
 }
 
 let seq = 0;
@@ -195,15 +251,15 @@ export function makeEnvelope(partial: Omit<MessageEnvelope, 'v' | 'id' | 'ts'> &
   };
 }
 
-/** 中继模式下按 to 字段路由的最小校验 */
+/** 中继模式下按 kind / id / from / to 做的最小校验（v 仅诊断，不参与门禁） */
 export function isEnvelope(value: unknown): value is MessageEnvelope {
   if (typeof value !== 'object' || value === null) {
     return false;
   }
   const e = value as Partial<MessageEnvelope>;
   return typeof e.id === 'string' && typeof e.from === 'string' && typeof e.to === 'string'
-    && (e.kind === 'hello' || e.kind === 'message' || e.kind === 'reply' || e.kind === 'presence' || e.kind === 'offline'
-      || e.kind === 'file-offer' || e.kind === 'file-chunk' || e.kind === 'file-ack' || e.kind === 'file-end' || e.kind === 'file-done'
+    && (e.kind === 'hello' || e.kind === 'message' || e.kind === 'presence'
       || e.kind === 'room' || e.kind === 'admin' || e.kind === 'room-event' || e.kind === 'memory'
-      || e.kind === 'memory-event' || e.kind === 'trust' || e.kind === 'error');
+      || e.kind === 'memory-event' || e.kind === 'trust' || e.kind === 'error'
+      || e.kind === 'ack' || e.kind === 'asset');
 }

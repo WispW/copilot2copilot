@@ -4,8 +4,11 @@ import { request as httpsRequest } from 'https';
 import { RawData, WebSocket } from 'ws';
 import { log, logError } from '../logger';
 import { isEnvelope, makeEnvelope, MessageEnvelope } from '../protocol';
-import { colleagueEnabled, Store } from '../store';
-import { ControlResult, MemoryChange, Transport, TransportStatus } from './types';
+import { Store } from '../store';
+import {
+  AssetUploadResult, ControlResult, MemoryChange, SendRoomMessageInput, SendRoomMessageResult,
+  Transport, TransportStatus,
+} from './types';
 
 /** 控制面请求（房间 / 管理）的应答超时 */
 const CONTROL_TIMEOUT_MS = 8000;
@@ -61,7 +64,6 @@ export class RelayTransport implements Transport {
   readonly onMemoryEvent = this.memoryEventEmitter.event;
 
   private ws?: WebSocket;
-  private queue: MessageEnvelope[] = [];
   private running = false;
   /** 待执行的重连定时器（手动断开 / 重新连接时取消） */
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -74,9 +76,11 @@ export class RelayTransport implements Transport {
   private adminToken = '';
   /** 控制面请求等待中的应答回调：中继应答的 id 与请求相同，据此关联 */
   private readonly pending = new Map<string, (result: ControlResult) => void>();
+  /** 房间消息发送等待中的 ack：refId（= 客户端消息 id） → 回调 */
+  private readonly acks = new Map<string, (result: SendRoomMessageResult) => void>();
+  /** 最近一次上报的档案 + availability，用于避免重复发送 */
+  private lastProfileKey = '';
   private onlinePeers = new Set<string>();
-  /** 已明确通告下线的同事（收到其任何消息后恢复在线） */
-  private readonly offlinePeers = new Set<string>();
 
   constructor(private readonly store: Store) {}
 
@@ -100,48 +104,13 @@ export class RelayTransport implements Transport {
     this.stopWatchdog();
     this.ws?.close();
     this.ws = undefined;
-    // 保留 queue：断开后重新连接时会补发，用户不会因为断开而丢消息；
-    // 在线/离线名单是上一次会话的缓存，重连后由中继的 presence 重建
+    this.lastProfileKey = '';
     // 授权名单不能留：中继口径是"断线即收回"，本机跟着清空
     this.store.setGrantedBy([]);
     this.onlinePeers.clear();
-    this.offlinePeers.clear();
     this.failPending('通信通道已停止');
+    this.failAcks('通信通道已停止');
     this.statusEmitter.fire({ state: 'stopped', detail: '中继模式已停止' });
-  }
-
-  send(env: MessageEnvelope): Promise<void> {
-    const out = { ...env, from: this.myRelayId(), to: this.resolveAddress(env.to) };
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      log(`[relay] 发送 ${env.kind} → ${out.to}（消息 ${env.id}）`);
-      this.ws.send(JSON.stringify(out));
-    } else {
-      log(`[relay] 未连接中继，入队 ${env.kind} → ${out.to}（队列 ${this.queue.length + 1} 条）`);
-      this.queue.push(out);
-    }
-    return Promise.resolve();
-  }
-
-  /** 同事 id → 中继上的路由 id */
-  private resolveAddress(to: string): string {
-    const colleague = this.store.config.colleagues.find(c => c.id === to);
-    return colleague?.relayPeerId || to;
-  }
-
-  /** 还在待发队列里的消息 id（断开 / 对方离线时入队，重连后补发） */
-  queuedIds(): string[] {
-    return this.queue.map(env => env.id);
-  }
-
-  /** 取消一条还没发出的排队消息：从队列里摘掉，避免对方上线后又被补发 */
-  cancelQueued(id: string): boolean {
-    const idx = this.queue.findIndex(env => env.id === id);
-    if (idx < 0) {
-      return false;
-    }
-    this.queue.splice(idx, 1);
-    log(`[relay] 已从待发队列取消消息 ${id}（剩余 ${this.queue.length} 条）`);
-    return true;
   }
 
   /** 本机在中继上的 id：一律取档案 id，各窗口因此天然使用不同 id */
@@ -150,23 +119,84 @@ export class RelayTransport implements Transport {
   }
 
   isOnline(peerId: string): boolean {
-    if (this.ws?.readyState !== WebSocket.OPEN || this.offlinePeers.has(peerId)) {
+    if (this.ws?.readyState !== WebSocket.OPEN) {
       return false;
     }
     const colleague = this.store.config.colleagues.find(c => c.id === peerId);
     return this.onlinePeers.has(colleague?.relayPeerId || peerId);
   }
 
-  /** 退出前尽力向所有沟通方发出下线通告（复用中继连接，不等待） */
-  sendOfflineNotice(): void {
-    const identity = this.store.config.identity;
-    for (const c of this.store.config.colleagues) {
-      if (!c.relayPeerId || !colleagueEnabled(c)) {
-        continue;
-      }
-      void this.send(makeEnvelope({ kind: 'offline', from: this.myRelayId(), to: c.id, profile: identity }));
-      log(`[relay] 已向 ${c.id} 发出下线通告`);
+  /**
+   * 发送一条房间消息并等待中继 ack。未连接时直接失败，不做本地排队——
+   * 中继是唯一权威，客户端不能假装“已发送”。
+   */
+  sendRoomMessage(input: SendRoomMessageInput): Promise<SendRoomMessageResult> {
+    const roomId = input.roomId;
+    if (this.ws?.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({
+        ok: false,
+        error: '未连接中继服务器，消息未发送',
+        messageId: '',
+        roomId,
+      });
     }
+    const env = makeEnvelope({
+      ...(input.id ? { id: input.id } : {}),
+      kind: 'message',
+      from: this.myRelayId(),
+      to: 'server',
+      roomId,
+      text: input.text,
+      ...(input.snippet ? { snippet: input.snippet } : {}),
+      ...(input.snippetLanguage ? { snippetLanguage: input.snippetLanguage } : {}),
+      ...(input.intent ? { intent: input.intent } : {}),
+      ...(input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {}),
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+      ...(input.assetRefs && input.assetRefs.length > 0 ? { assetRefs: input.assetRefs } : {}),
+    });
+    return new Promise<SendRoomMessageResult>(resolve => {
+      const timer = setTimeout(() => {
+        this.acks.delete(env.id);
+        resolve({ ok: false, error: '中继未回执（等待超时）', messageId: env.id, roomId });
+      }, 15000);
+      this.acks.set(env.id, result => {
+        clearTimeout(timer);
+        resolve(result);
+      });
+      log(`[relay] 发送房间消息 ${env.id} → 房间 ${roomId}（@ ${input.mentions?.length ?? 0} 人）`);
+      try {
+        this.ws?.send(JSON.stringify(env));
+      } catch (err) {
+        clearTimeout(timer);
+        this.acks.delete(env.id);
+        resolve({ ok: false, error: `发送失败：${(err as Error).message}`, messageId: env.id, roomId });
+      }
+    });
+  }
+
+  /** 同步所有已加入房间的增量消息与资产 */
+  syncRooms(cursors: Record<string, number>): Promise<ControlResult> {
+    return this.controlOp('room', 'sync', { cursors }, 20000);
+  }
+
+  /** 加载某房间历史消息 */
+  history(roomId: string, options: { afterSeq?: number; beforeSeq?: number; limit?: number } = {}): Promise<ControlResult> {
+    return this.controlOp('room', 'history', { roomId, ...options }, 15000);
+  }
+
+  /** 更新房间已读游标 */
+  markRead(roomId: string, seq: number): Promise<ControlResult> {
+    return this.controlOp('room', 'read', { roomId, seq });
+  }
+
+  /** 查询单条消息的待回复成员与已收到回复 */
+  messageInfo(messageId: string): Promise<ControlResult> {
+    return this.controlOp('room', 'message', { messageId });
+  }
+
+  /** 资产操作（上传/下载/列表/取消共享） */
+  assetOp(op: string, payload: Record<string, unknown> = {}, timeoutMs = 30000): Promise<ControlResult> {
+    return this.controlOp('asset', op, payload, timeoutMs);
   }
 
   /**
@@ -306,18 +336,11 @@ export class RelayTransport implements Transport {
       this.statusEmitter.fire({ state: 'online', detail: '已连接中继服务器' });
       this.fetchRelayInfo(url);
       const identity = this.store.config.identity;
-      // 向中继上报自己的档案（to='server' 由中继登记后广播给所有在线设备），中继是档案的权威来源
+      // 向中继上报自己的档案（中继是档案的权威来源）；availability 由「无人值守」决定
       log(`[relay] 向中继上报档案（角色=${identity.role || '空'} 负责=${identity.scope || '空'}）`);
-      ws.send(JSON.stringify(makeEnvelope({ kind: 'hello', from: this.myRelayId(), to: 'server', profile: identity })));
+      this.reportProfile();
       // 上报写授权名单（中继内存态，断线即收回；重连后需要重新上报）
       this.reportTrust(this.store.execGrantees());
-      const queued = this.queue.splice(0);
-      if (queued.length > 0) {
-        log(`[relay] 补发队列消息 ${queued.length} 条`);
-      }
-      for (const env of queued) {
-        ws.send(JSON.stringify(env));
-      }
     });
     ws.on('message', data => {
       stats.lastFrameAt = Date.now();
@@ -334,6 +357,7 @@ export class RelayTransport implements Transport {
         return;
       }
       this.ws = undefined;
+      this.lastProfileKey = '';
       this.stopWatchdog();
       const reasonText = reason.toString();
       const aliveMs = Date.now() - stats.startedAt;
@@ -345,6 +369,7 @@ export class RelayTransport implements Transport {
       // 授权名单由中继权威下发且"断线即收回"：断开后本机不能继续按旧名单声称对方已授权
       this.store.setGrantedBy([]);
       this.failPending('与中继的连接已断开');
+      this.failAcks('与中继的连接已断开');
       if (!this.running) {
         return;
       }
@@ -431,6 +456,15 @@ export class RelayTransport implements Transport {
     if (!isEnvelope(parsed)) {
       return;
     }
+    // 管理员清空房间消息：中继主动推送，需要丢弃本地缓存并重置同步游标
+    if (parsed.kind === 'room' && parsed.op === 'purged') {
+      const roomId = typeof parsed.payload?.roomId === 'string' ? parsed.payload.roomId : '';
+      if (roomId) {
+        log(`[relay] 房间 ${roomId} 的消息已被管理员清空，丢弃本地缓存`);
+        void this.store.clearRoomMessages(roomId);
+      }
+      return;
+    }
     // 信任授权：既可能是对 report 的应答（按 id 关联），也可能是中继主动下发的"我被谁授权"
     if (parsed.kind === 'trust') {
       const resolveTrust = this.pending.get(parsed.id);
@@ -450,14 +484,35 @@ export class RelayTransport implements Transport {
       log(`[relay] 收到未匹配的信任消息（op=${parsed.op ?? '(空)'}），已忽略`);
       return;
     }
-    // 控制面：房间 / 管理 / 记忆应答按请求 id 关联；都不进消息通道
-    if (parsed.kind === 'room' || parsed.kind === 'admin' || parsed.kind === 'memory') {
+    // 控制面：房间 / 管理 / 记忆 / 资产应答按请求 id 关联；都不进消息通道
+    if (parsed.kind === 'room' || parsed.kind === 'admin' || parsed.kind === 'memory' || parsed.kind === 'asset') {
       const resolve = this.pending.get(parsed.id);
       if (resolve) {
         this.pending.delete(parsed.id);
         resolve({ ok: parsed.ok === true, error: parsed.error, env: parsed });
       } else {
-        log(`[relay] 收到未匹配的控制面应答（op=${parsed.op ?? '(空)'}），已忽略`);
+        log(`[relay] 收到未匹配的控制面应答（kind=${parsed.kind}, op=${parsed.op ?? '(空)'}），已忽略`);
+      }
+      return;
+    }
+    // 房间消息发送回执：refId = 客户端消息 id
+    if (parsed.kind === 'ack') {
+      const refId = parsed.refId || '';
+      const resolve = this.acks.get(refId);
+      if (resolve) {
+        this.acks.delete(refId);
+        resolve({
+          ok: parsed.ok !== false,
+          error: parsed.error,
+          messageId: refId,
+          roomId: parsed.roomId || '',
+          seq: parsed.seq,
+          ts: parsed.ts,
+          deliveredTo: parsed.deliveredTo,
+          offlineMembers: parsed.offlineMembers,
+        });
+      } else {
+        log(`[relay] 收到未匹配的发送回执（refId=${refId || '(空)'}），已忽略`);
       }
       return;
     }
@@ -484,12 +539,31 @@ export class RelayTransport implements Transport {
       const rooms = Array.isArray(parsed.rooms) ? parsed.rooms : [];
       const categories = Array.isArray(parsed.categories) ? parsed.categories : [];
       log(`[relay] 房间列表更新：${rooms.length} 个房间、${categories.length} 个分类`);
+      const before = new Set(this.store.getRooms().filter(room => room.joined).map(room => room.id));
       this.store.setRooms(rooms);
       this.store.setCategories(categories);
+      const after = new Set(rooms.filter(room => room.joined).map(room => room.id));
+      for (const roomId of before) {
+        if (!after.has(roomId)) {
+          // 房间已解散或被移出：清掉本地时间线，避免残留
+          void this.store.clearRoomMessages(roomId);
+        }
+      }
       return;
     }
     if (parsed.kind === 'error') {
       log(`[relay] 中继拒收回执：${parsed.error ?? '(无原因)'}（原消息 ${parsed.refId || '(未知)'}）`);
+      const refId = parsed.refId || '';
+      const resolve = refId ? this.acks.get(refId) : undefined;
+      if (resolve) {
+        this.acks.delete(refId);
+        resolve({
+          ok: false,
+          error: parsed.error || '中继拒绝',
+          messageId: refId,
+          roomId: parsed.roomId || '',
+        });
+      }
       this.rejectedEmitter.fire(parsed);
       return;
     }
@@ -503,16 +577,6 @@ export class RelayTransport implements Transport {
       void this.registerDiscoveredPeers();
       this.refreshPresenceStatus();
       return;
-    }
-    if (parsed.kind === 'offline') {
-      this.offlinePeers.add(parsed.from);
-      log(`[relay] 同事 ${parsed.from} 已通告下线`);
-      this.refreshPresenceStatus();
-      return;
-    }
-    if (this.offlinePeers.delete(parsed.from)) {
-      log(`[relay] 同事 ${parsed.from} 恢复在线`);
-      this.refreshPresenceStatus();
     }
     log(`[relay] 收到 ${parsed.kind} from=${parsed.from}（消息 ${parsed.id}）`);
     if (parsed.profile) {
@@ -560,11 +624,25 @@ export class RelayTransport implements Transport {
     }
   }
 
+  /** 连接断开/停止时让等待中的发送回执立即失败 */
+  private failAcks(reason: string): void {
+    const waiting = [...this.acks.entries()];
+    this.acks.clear();
+    for (const [refId, resolve] of waiting) {
+      resolve({ ok: false, error: reason, messageId: refId, roomId: '' });
+    }
+  }
+
   /**
-   * 中继控制面操作（房间 / 管理）：请求发往 to='server'，中继应答的 id 与请求相同。
-   * 未连接或超时（旧版中继不认识该操作）时返回 ok=false，由界面提示。
+   * 中继控制面操作（房间 / 管理 / 记忆 / 资产）：请求发往 to='server'，中继应答的 id 与请求相同。
+   * 未连接或超时返回 ok=false，由界面提示。
    */
-  controlOp(kind: 'room' | 'admin' | 'memory' | 'trust', op: string, payload?: Record<string, unknown>): Promise<ControlResult> {
+  controlOp(
+    kind: 'room' | 'admin' | 'memory' | 'trust' | 'asset',
+    op: string,
+    payload?: Record<string, unknown>,
+    timeoutMs = CONTROL_TIMEOUT_MS,
+  ): Promise<ControlResult> {
     if (this.ws?.readyState !== WebSocket.OPEN) {
       return Promise.resolve({ ok: false, error: '未连接中继服务器，无法执行该操作' });
     }
@@ -573,7 +651,7 @@ export class RelayTransport implements Transport {
       const timer = setTimeout(() => {
         this.pending.delete(env.id);
         resolve({ ok: false, error: '中继未响应（可能服务端版本过旧，请升级中继后重试）' });
-      }, CONTROL_TIMEOUT_MS);
+      }, timeoutMs);
       this.pending.set(env.id, result => {
         clearTimeout(timer);
         resolve(result);
@@ -600,6 +678,27 @@ export class RelayTransport implements Transport {
         log(`[relay] 上报写授权名单失败：${result.error ?? '(未知)'}`);
       }
     });
+  }
+
+  /** 上报档案与 availability；值未变化时不重复发 */
+  reportProfile(): void {
+    if (this.ws?.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const identity = this.store.config.identity;
+    const availability = this.store.config.behavior.unattended ? 'auto' : 'manual';
+    const key = `${identity.id}\0${identity.role}\0${identity.scope}\0${availability}`;
+    if (key === this.lastProfileKey) {
+      return;
+    }
+    this.lastProfileKey = key;
+    this.ws.send(JSON.stringify(makeEnvelope({
+      kind: 'hello',
+      from: this.myRelayId(),
+      to: 'server',
+      profile: { ...identity, availability },
+    })));
+    log(`[relay] 已上报档案与可用性（availability=${availability}）`);
   }
 
   /** 询问 /healthz 获取中继运行版本（仅展示用；版本门禁由握手时的 4008 判定） */
@@ -629,7 +728,7 @@ export class RelayTransport implements Transport {
             const parsed = JSON.parse(body) as { version?: unknown; protocol?: unknown };
             this.store.setRelayInfo(
               typeof parsed.version === 'string' ? parsed.version : '',
-              typeof parsed.protocol === 'number' ? parsed.protocol : 0,
+              typeof parsed.protocol === 'string' ? parsed.protocol : '',
             );
           } catch {
             // /healthz 不可解析：界面显示为空即可

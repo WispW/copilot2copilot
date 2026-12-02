@@ -1,6 +1,8 @@
 import type {
+  PanelAdminContentMessage,
   PanelAdminMemoryDetailMessage,
   PanelAdminMemoryMessage,
+  PanelAssetsMessage,
   PanelMemoryMessage,
   PanelStateMessage,
   WebviewMessage,
@@ -62,6 +64,30 @@ export function onAdminMemoryDetail(handler: (msg: PanelAdminMemoryDetailMessage
   const listener = (event: MessageEvent): void => {
     const data = event.data as PanelAdminMemoryDetailMessage | undefined;
     if (data && data.type === 'adminMemoryDetail') {
+      handler(data);
+    }
+  };
+  window.addEventListener('message', listener);
+  return () => window.removeEventListener('message', listener);
+}
+
+/** 订阅房间共享文件列表 */
+export function onAssetState(handler: (msg: PanelAssetsMessage) => void): () => void {
+  const listener = (event: MessageEvent): void => {
+    const data = event.data as PanelAssetsMessage | undefined;
+    if (data && data.type === 'assetState') {
+      handler(data);
+    }
+  };
+  window.addEventListener('message', listener);
+  return () => window.removeEventListener('message', listener);
+}
+
+/** 订阅管理员查看房间消息/文件的结果 */
+export function onAdminContent(handler: (msg: PanelAdminContentMessage) => void): () => void {
+  const listener = (event: MessageEvent): void => {
+    const data = event.data as PanelAdminContentMessage | undefined;
+    if (data && data.type === 'adminContent') {
       handler(data);
     }
   };
