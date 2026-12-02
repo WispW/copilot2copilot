@@ -36,7 +36,7 @@ const relay = createServer((req, res) => {
   if (req.url.startsWith('/healthz')) {
     const answer = () => {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', version: '2026.11.12', protocol: '2026.11.12' }));
+      res.end(JSON.stringify({ status: 'ok', version: '2026.12.2', protocol: '2026.12.2' }));
     };
     if (healthzDelay > 0) setTimeout(answer, healthzDelay);
     else answer();
@@ -69,13 +69,13 @@ relay.on('upgrade', (req, socket, head) => {
       try { env = JSON.parse(String(raw)); } catch { return; }
       if (env.kind === 'message') {
         ws.send(JSON.stringify({
-          v: '2026.11.12', kind: 'ack', id: `ack-${env.id}`, from: 'server', to: 'lifecycle-test', ts: Date.now(),
+          v: '2026.12.2', kind: 'ack', id: `ack-${env.id}`, from: 'server', to: 'lifecycle-test', ts: Date.now(),
           refId: env.id, ok: true, roomId: env.roomId, seq: 1, deliveredTo: ['peer-x'], offlineMembers: [],
         }));
       }
       if (env.kind === 'room' && env.op === 'message') {
         ws.send(JSON.stringify({
-          v: '2026.11.12', kind: 'room', id: env.id, from: 'server', to: 'lifecycle-test', ts: Date.now(),
+          v: '2026.12.2', kind: 'room', id: env.id, from: 'server', to: 'lifecycle-test', ts: Date.now(),
           op: 'message', ok: true,
           payload: {
             roomId: 'r1',

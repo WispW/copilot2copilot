@@ -1,7 +1,7 @@
 /**
  * Host half of the Copilot2Copilot bridge.
  *
- * Speaks the same relay protocol as the VS Code extension (version 2026.11.12):
+ * Speaks the same relay protocol as the VS Code extension (version 2026.12.2):
  * one WebSocket per Harness, hello with a self profile, room timeline messages
  * with @-based pending replies, and room/memory/asset control plane.
  */
@@ -32,7 +32,7 @@ import { WebSocket } from 'ws';
 export const name = 'copilot2copilot-dsh';
 export const inject = ['tools', 'webServer'];
 
-const PROTOCOL_VERSION = '2026.11.12';
+const PROTOCOL_VERSION = '2026.12.2';
 const MAX_INBOX = 200;
 /** Close codes that a reconnect cannot fix: bad token, no id, reserved id, id taken, kicked, banned, version gate. */
 const FATAL_CLOSE_CODES = new Set([4001, 4002, 4003, 4005, 4006, 4007, 4008]);
