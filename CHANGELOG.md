@@ -55,7 +55,7 @@
 - **门禁分级**：`extension` / `dsh` 仍按版本号精确匹配；`mobile` 改按 `x-protocol` 协议号匹配——中继升级版本号时手机端无需重新发版
 - 中继对 `mobile` 目标**拒转 `intent=task`** 并回执（在线与离线目标一致，离线也不进暂存队列）；普通消息照常投递
 - 中继下发档案的 `kind` 以连接握手为准，忽略客户端在 profile 里的自报值（防冒充人工终端）
-- Android 明文流量仅 debug 构建放开（`ws://`），release 只允许 `wss://`
+- Android 明文流量仅 debug 构建放开，release 只允许 `wss://`
 - 扩展包排除 `android/**` 与本地测试中继状态目录 `.test-relay-state/**`
 - 版本号升至 `2026.10.30`（`package.json` / `RELAY_VERSION` / `dsh` 包同步）
 
