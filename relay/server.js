@@ -65,9 +65,11 @@ const STATE_ROOT = process.env.STATE_DIRECTORY || __dirname;
 const MESSAGES_DIR = process.env.TALK2COPILOT_MESSAGES_DIR || path.join(STATE_ROOT, 'messages');
 /** 房间共享文件目录：按房间隔离，content-addressed 存放 */
 const FILES_DIR = process.env.TALK2COPILOT_FILES_DIR || path.join(STATE_ROOT, 'files');
-/** 资产元数据与已读游标 */
+/** 资产元数据、已读游标与待回复快照 */
 const ASSETS_FILE = process.env.TALK2COPILOT_ASSETS_FILE || path.join(STATE_ROOT, 'assets.json');
 const CURSORS_FILE = process.env.TALK2COPILOT_CURSORS_FILE || path.join(STATE_ROOT, 'cursors.json');
+/** 每个房间一份待回复快照：记下被 @ 成员的回复义务（含“已因离开房间被清除”的状态） */
+const PENDING_DIR = process.env.TALK2COPILOT_PENDING_DIR || path.join(STATE_ROOT, 'pending');
 /** 单条消息正文上限与分页上限 */
 const MESSAGE_TEXT_MAX = 8000;
 const MESSAGE_PAGE_LIMIT = 200;
@@ -342,8 +344,10 @@ function saveState() {
     const tmp = `${ROOMS_FILE}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(tmp, ROOMS_FILE);
+    return true;
   } catch (err) {
     log('warn', '房间状态写入失败（本次仅内存生效，重启会丢失）', { file: ROOMS_FILE, error: err.message });
+    return false;
   }
 }
 
@@ -426,6 +430,67 @@ function roomLog(roomId) {
   return log;
 }
 
+function pendingPath(roomId) {
+  return path.join(PENDING_DIR, `${roomId}.json`);
+}
+
+/**
+ * 持久化房间的待回复快照。
+ * 之所以不能只靠消息日志 + 当前成员重建：成员离开时其回复义务已被清除，
+ * 之后又重新加入（或中继重启）时，重建会把已经免除的义务又加回来。
+ */
+function savePendingState(roomId) {
+  const logData = roomLogs.get(roomId);
+  if (!logData) {
+    return false;
+  }
+  const pending = {};
+  for (const [messageId, members] of logData.pending) {
+    pending[messageId] = [...members];
+  }
+  try {
+    ensureDir(PENDING_DIR);
+    const tmp = `${pendingPath(roomId)}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, pending }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, pendingPath(roomId));
+    return true;
+  } catch (err) {
+    log('warn', '待回复快照写入失败（重启后可能按成员关系重建）', { roomId, error: err.message });
+    return false;
+  }
+}
+
+function loadPendingState(roomId) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(pendingPath(roomId), 'utf8'));
+    const pending = new Map();
+    const source = raw && typeof raw.pending === 'object' && raw.pending ? raw.pending : {};
+    for (const [messageId, members] of Object.entries(source)) {
+      if (typeof messageId !== 'string' || !Array.isArray(members)) {
+        continue;
+      }
+      const set = new Set(members.filter(member => typeof member === 'string' && member));
+      if (set.size > 0) {
+        pending.set(messageId, set);
+      }
+    }
+    return pending;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      log('warn', '待回复快照无法解析，按消息与成员关系重建', { roomId, error: err.message });
+    }
+    return null;
+  }
+}
+
+function deletePendingState(roomId) {
+  try {
+    fs.rmSync(pendingPath(roomId), { force: true });
+  } catch (err) {
+    log('warn', '删除待回复快照失败', { roomId, error: err.message });
+  }
+}
+
 /** 对外消息（去掉内部字段，字段名与 src/protocol.ts 的 RoomMessage 对齐） */
 function publicMessage(record) {
   if (!record) {
@@ -454,8 +519,8 @@ function publicMessage(record) {
  * replyTo 的回复只清除"回复者自己"的待回复，不继承原消息的 @。
  */
 function appendMessageRecord(room, input, from) {
-  const log = roomLog(room.id);
-  const seqNo = log.messages.length > 0 ? log.messages[log.messages.length - 1].seq + 1 : 1;
+  const logData = roomLog(room.id);
+  const seqNo = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq + 1 : 1;
   const record = {
     id: String(input.id),
     roomId: room.id,
@@ -479,36 +544,36 @@ function appendMessageRecord(room, input, from) {
       ? input.kind
       : 'message',
   };
-  log.messages.push(record);
-  log.byId.set(record.id, record);
+  // 先落盘再进内存：写失败时绝不 ack / 广播一条重启后会消失的消息
+  try {
+    ensureDir(MESSAGES_DIR);
+    fs.appendFileSync(messageLogPath(room.id), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  } catch (err) {
+    throw new Error(`消息日志写入失败：${err.message}`);
+  }
+  logData.messages.push(record);
+  logData.byId.set(record.id, record);
   if (record.mentions.length > 0) {
-    log.pending.set(record.id, new Set(record.mentions));
+    logData.pending.set(record.id, new Set(record.mentions));
   }
   if (record.replyTo) {
-    const target = log.pending.get(record.replyTo);
+    const target = logData.pending.get(record.replyTo);
     if (target) {
       target.delete(from);
       if (target.size === 0) {
-        log.pending.delete(record.replyTo);
+        logData.pending.delete(record.replyTo);
       }
     }
-    let byMember = log.repliesByTarget.get(record.replyTo);
+    let byMember = logData.repliesByTarget.get(record.replyTo);
     if (!byMember) {
       byMember = new Map();
-      log.repliesByTarget.set(record.replyTo, byMember);
+      logData.repliesByTarget.set(record.replyTo, byMember);
     }
     if (!byMember.has(from)) {
       byMember.set(from, record.id);
     }
   }
-  try {
-    ensureDir(MESSAGES_DIR);
-    fs.appendFileSync(messageLogPath(room.id), `${JSON.stringify(record)}\n`, { mode: 0o600 });
-  } catch (err) {
-    log('error', '消息落盘失败（本次仅内存生效，重启会丢）', {
-      roomId: room.id, messageId: record.id, error: err.message,
-    });
-  }
+  savePendingState(room.id);
   return record;
 }
 
@@ -538,24 +603,82 @@ function readCursorOf(deviceId, roomId) {
   return readCursors.get(`${deviceId}\0${roomId}`) || 0;
 }
 
+/**
+ * 未读计数缓存：房间永久保留历史，不能每来一条消息就从头扫一遍。
+ * 以 (viewer, readSeq, uptoSeq) 为界增量累加；读游标变化或消息被清空时重算。
+ */
+const unreadCache = new Map();
+
+function clearUnreadCache(roomId) {
+  for (const key of [...unreadCache.keys()]) {
+    if (key.endsWith(`\0${roomId}`)) {
+      unreadCache.delete(key);
+    }
+  }
+}
+
+/** 二分查找第一条 seq > afterSeq 的消息下标（messages 按 seq 升序） */
+function firstMessageAfterSeq(messages, afterSeq) {
+  let lo = 0;
+  let hi = messages.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (messages[mid].seq <= afterSeq) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+/** 二分查找第一条 seq >= beforeSeq 的消息下标 */
+function firstMessageAtOrAfterSeq(messages, beforeSeq) {
+  let lo = 0;
+  let hi = messages.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (messages[mid].seq < beforeSeq) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 function countUnread(room, viewerId) {
   const log = roomLog(room.id);
   const cursor = readCursorOf(viewerId, room.id);
+  const lastSeq = log.messages.length > 0 ? log.messages[log.messages.length - 1].seq : 0;
+  const key = `${viewerId}\0${room.id}`;
+  const cached = unreadCache.get(key);
+  if (cached && cached.cursor === cursor && cached.uptoSeq <= lastSeq) {
+    let count = cached.count;
+    const start = firstMessageAfterSeq(log.messages, cached.uptoSeq);
+    for (let i = start; i < log.messages.length; i += 1) {
+      if (log.messages[i].from !== viewerId) {
+        count += 1;
+      }
+    }
+    unreadCache.set(key, { cursor, uptoSeq: lastSeq, count });
+    return count;
+  }
   let count = 0;
-  for (const msg of log.messages) {
-    if (msg.seq > cursor && msg.from !== viewerId) {
+  for (let i = firstMessageAfterSeq(log.messages, cursor); i < log.messages.length; i += 1) {
+    if (log.messages[i].from !== viewerId) {
       count += 1;
     }
   }
+  unreadCache.set(key, { cursor, uptoSeq: lastSeq, count });
   return count;
 }
 
 function countMustReply(room, viewerId) {
   const log = roomLog(room.id);
   let count = 0;
-  for (const msg of log.messages) {
-    const pending = log.pending.get(msg.id);
-    if (pending && pending.has(viewerId)) {
+  for (const pending of log.pending.values()) {
+    if (pending.has(viewerId)) {
       count += 1;
     }
   }
@@ -565,12 +688,9 @@ function countMustReply(room, viewerId) {
 function countAwaiting(room, viewerId) {
   const log = roomLog(room.id);
   let count = 0;
-  for (const msg of log.messages) {
-    if (msg.from !== viewerId) {
-      continue;
-    }
-    const pending = log.pending.get(msg.id);
-    if (pending && pending.size > 0) {
+  for (const [messageId, pending] of log.pending) {
+    const msg = log.byId.get(messageId);
+    if (msg && msg.from === viewerId && pending.size > 0) {
       count += 1;
     }
   }
@@ -655,25 +775,54 @@ function loadMessages() {
       total += 1;
     }
     logData.messages.sort((a, b) => a.seq - b.seq);
-    // 重建待回复 / 回复索引：只保留仍是房间成员的被 @ 成员
-    for (const record of logData.messages) {
-      if (record.mentions.length === 0) {
-        continue;
+
+    // 待回复状态优先使用 sidecar：成员离开/被移出时清除的义务不能靠“当前成员”重建回来。
+    // 若 sidecar 比消息日志旧（上次写入失败），回退到按消息 + 成员重建。
+    let pendingMtime = 0;
+    let logMtime = 0;
+    try {
+      pendingMtime = fs.statSync(pendingPath(roomId)).mtimeMs;
+    } catch {
+      // 首次启动/旧数据：没有 sidecar
+    }
+    try {
+      logMtime = fs.statSync(path.join(MESSAGES_DIR, name)).mtimeMs;
+    } catch {
+      // 忽略：没有日志文件时按空前缀处理
+    }
+    const persisted = pendingMtime > 0 && pendingMtime >= logMtime ? loadPendingState(roomId) : null;
+
+    if (persisted !== null) {
+      for (const messageId of [...persisted.keys()]) {
+        if (!logData.byId.has(messageId)) {
+          persisted.delete(messageId);
+        }
       }
-      const pending = new Set(record.mentions.filter(member => room.members.has(member)));
-      if (pending.size > 0) {
-        logData.pending.set(record.id, pending);
+      logData.pending = persisted;
+    } else {
+      for (const record of logData.messages) {
+        if (record.mentions.length === 0) {
+          continue;
+        }
+        const pending = new Set(record.mentions.filter(member => room.members.has(member)));
+        if (pending.size > 0) {
+          logData.pending.set(record.id, pending);
+        }
       }
     }
+
+    // 回复索引总是从日志重建；待回复的清除只由 sidecar 或下面的回退逻辑负责
     for (const record of logData.messages) {
       if (!record.replyTo) {
         continue;
       }
-      const pending = logData.pending.get(record.replyTo);
-      if (pending) {
-        pending.delete(record.from);
-        if (pending.size === 0) {
-          logData.pending.delete(record.replyTo);
+      if (persisted === null) {
+        const pending = logData.pending.get(record.replyTo);
+        if (pending) {
+          pending.delete(record.from);
+          if (pending.size === 0) {
+            logData.pending.delete(record.replyTo);
+          }
         }
       }
       let byMember = logData.repliesByTarget.get(record.replyTo);
@@ -684,6 +833,9 @@ function loadMessages() {
       if (!byMember.has(record.from)) {
         byMember.set(record.from, record.id);
       }
+    }
+    if (persisted === null) {
+      savePendingState(roomId);
     }
   }
   log('info', '已载入房间消息日志', { rooms: roomLogs.size, messages: total, dir: MESSAGES_DIR });
@@ -700,6 +852,7 @@ function removeMemberFromPending(roomId, memberId) {
       log.pending.delete(messageId);
     }
   }
+  savePendingState(roomId);
 }
 
 /** 向房间在线成员广播一条消息（信封 kind 恒为 message，业务类型放 messageKind） */
@@ -782,7 +935,8 @@ function saveAssets() {
     }, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(tmp, ASSETS_FILE);
   } catch (err) {
-    log('warn', '资产元数据写入失败（本次仅内存生效）', { file: ASSETS_FILE, error: err.message });
+    log('error', '资产元数据写入失败', { file: ASSETS_FILE, error: err.message });
+    throw new Error(`资产元数据写入失败：${err.message}`);
   }
 }
 
@@ -836,7 +990,8 @@ function saveCursors() {
     fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, cursors: rows }, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(tmp, CURSORS_FILE);
   } catch (err) {
-    log('warn', '已读游标写入失败（本次仅内存生效）', { file: CURSORS_FILE, error: err.message });
+    log('error', '已读游标写入失败', { file: CURSORS_FILE, error: err.message });
+    throw new Error(`已读游标写入失败：${err.message}`);
   }
 }
 
@@ -877,6 +1032,7 @@ function listAssets(roomId, includeRevoked = false) {
 }
 
 function createAsset(room, owner, meta, messageId, note) {
+  const recordId = typeof messageId === 'string' && messageId ? messageId : newServerMessageId('as');
   const asset = {
     assetId: newAssetId(),
     roomId: room.id,
@@ -885,7 +1041,7 @@ function createAsset(room, owner, meta, messageId, note) {
     sha256: String(meta.sha256 || ''),
     owner,
     createdAt: Date.now(),
-    ...(messageId ? { messageId } : {}),
+    messageId: recordId,
   };
   assets.set(asset.assetId, asset);
   let set = roomAssets.get(room.id);
@@ -894,14 +1050,32 @@ function createAsset(room, owner, meta, messageId, note) {
     roomAssets.set(room.id, set);
   }
   set.add(asset.assetId);
-  const record = appendMessageRecord(room, {
-    id: newServerMessageId('as'),
-    text: typeof note === 'string' ? note : '',
-    assetRefs: [asset.assetId],
-    kind: 'asset-share',
-  }, owner);
-  asset.messageId = record.id;
-  saveAssets();
+  // 先保存资产元数据，再写共享事件：避免重启后出现“事件引用一个不存在的资产”
+  try {
+    saveAssets();
+  } catch (err) {
+    assets.delete(asset.assetId);
+    roomAssets.get(room.id)?.delete(asset.assetId);
+    throw err;
+  }
+  let record;
+  try {
+    record = appendMessageRecord(room, {
+      id: recordId,
+      text: typeof note === 'string' ? note : '',
+      assetRefs: [asset.assetId],
+      kind: 'asset-share',
+    }, owner);
+  } catch (err) {
+    assets.delete(asset.assetId);
+    roomAssets.get(room.id)?.delete(asset.assetId);
+    try {
+      saveAssets();
+    } catch {
+      // 回滚元数据也失败：保留日志，后续由管理员清理
+    }
+    throw err;
+  }
   broadcastRoomMessage(room, record);
   return { asset, record };
 }
@@ -910,16 +1084,32 @@ function deleteAsset(asset, by) {
   if (!asset || asset.revoked) {
     return false;
   }
+  const previous = asset.revoked;
   asset.revoked = { by, at: Date.now() };
+  // 元数据先落盘；写失败则不报告“取消共享成功”
+  try {
+    saveAssets();
+  } catch (err) {
+    if (previous) {
+      asset.revoked = previous;
+    } else {
+      delete asset.revoked;
+    }
+    throw err;
+  }
   const room = rooms.get(asset.roomId);
   if (room) {
-    const record = appendMessageRecord(room, {
-      id: newServerMessageId('ar'),
-      text: asset.name,
-      assetRefs: [asset.assetId],
-      kind: 'asset-revoke',
-    }, by);
-    broadcastRoomMessage(room, record);
+    try {
+      const record = appendMessageRecord(room, {
+        id: newServerMessageId('ar'),
+        text: asset.name,
+        assetRefs: [asset.assetId],
+        kind: 'asset-revoke',
+      }, by);
+      broadcastRoomMessage(room, record);
+    } catch (err) {
+      log('warn', '取消共享已生效，但时间线事件写入失败', { assetId: asset.assetId, error: err.message });
+    }
   }
   // 同房间没有其它未撤销资产引用同一 blob 时删除文件本体
   const stillUsed = [...(roomAssets.get(asset.roomId) || [])].some(assetId => {
@@ -933,7 +1123,54 @@ function deleteAsset(asset, by) {
       log('warn', '删除资产文件失败', { assetId: asset.assetId, error: err.message });
     }
   }
-  saveAssets();
+  return true;
+}
+
+/** 管理员彻底清理资产：删除元数据与文件本体，并留下一条取消共享事件 */
+function purgeAsset(asset, by) {
+  if (!asset) {
+    return false;
+  }
+  const room = rooms.get(asset.roomId);
+  const snapshot = { ...asset };
+  assets.delete(asset.assetId);
+  roomAssets.get(asset.roomId)?.delete(asset.assetId);
+  try {
+    saveAssets();
+  } catch (err) {
+    assets.set(snapshot.assetId, snapshot);
+    let set = roomAssets.get(snapshot.roomId);
+    if (!set) {
+      set = new Set();
+      roomAssets.set(snapshot.roomId, set);
+    }
+    set.add(snapshot.assetId);
+    throw err;
+  }
+  const stillUsed = [...(roomAssets.get(snapshot.roomId) || [])].some(assetId => {
+    const other = assets.get(assetId);
+    return other && other.assetId !== snapshot.assetId && !other.revoked && other.sha256 === snapshot.sha256;
+  });
+  if (!stillUsed) {
+    try {
+      fs.rmSync(assetBlobPath(snapshot.roomId, snapshot.sha256), { force: true });
+    } catch (err) {
+      log('warn', '清理资产文件失败', { assetId: snapshot.assetId, error: err.message });
+    }
+  }
+  if (room) {
+    try {
+      const record = appendMessageRecord(room, {
+        id: newServerMessageId('ar'),
+        text: snapshot.name,
+        assetRefs: [snapshot.assetId],
+        kind: 'asset-revoke',
+      }, by);
+      broadcastRoomMessage(room, record);
+    } catch (err) {
+      log('warn', '资产已清理，但时间线事件写入失败', { assetId: snapshot.assetId, error: err.message });
+    }
+  }
   return true;
 }
 
@@ -941,29 +1178,33 @@ function deleteAsset(asset, by) {
 function purgeRoomData(roomId) {
   const roomLogData = roomLogs.get(roomId);
   const messages = roomLogData ? roomLogData.messages.length : 0;
-  roomLogs.delete(roomId);
   try {
     fs.rmSync(messageLogPath(roomId), { force: true });
   } catch (err) {
-    log('warn', '删除房间消息日志失败', { roomId, error: err.message });
+    throw new Error(`删除消息日志失败：${err.message}`);
   }
+  roomLogs.delete(roomId);
+  clearUnreadCache(roomId);
+  deletePendingState(roomId);
   const assetIds = [...(roomAssets.get(roomId) || [])];
+  const errors = [];
   for (const assetId of assetIds) {
     const asset = assets.get(assetId);
-    if (asset) {
-      try {
-        fs.rmSync(assetBlobPath(roomId, asset.sha256), { force: true });
-      } catch (err) {
-        log('warn', '删除资产文件失败', { roomId, assetId, error: err.message });
-      }
-      assets.delete(assetId);
+    if (!asset) {
+      continue;
     }
+    try {
+      fs.rmSync(assetBlobPath(roomId, asset.sha256), { force: true });
+    } catch (err) {
+      errors.push(`资产 ${assetId}：${err.message}`);
+    }
+    assets.delete(assetId);
   }
   roomAssets.delete(roomId);
   try {
     fs.rmSync(path.join(FILES_DIR, roomId), { recursive: true, force: true });
   } catch (err) {
-    log('warn', '删除房间资产目录失败', { roomId, error: err.message });
+    errors.push(`资产目录：${err.message}`);
   }
   for (const key of [...readCursors.keys()]) {
     if (key.endsWith(`\0${roomId}`)) {
@@ -972,20 +1213,56 @@ function purgeRoomData(roomId) {
   }
   saveAssets();
   saveCursors();
+  if (errors.length > 0) {
+    throw new Error(`房间数据已从状态中删除，但部分文件清理失败：${errors.join('；')}`);
+  }
   return { messages, assets: assetIds.length };
 }
 
-/** 只清空某个房间的消息日志（保留资产与房间本身） */
+/** 只清空某个房间的消息日志（保留资产与房间本身），并重置该房间的已读游标 */
 function purgeRoomMessagesOnly(roomId) {
   const roomLogData = roomLogs.get(roomId);
   const count = roomLogData ? roomLogData.messages.length : 0;
-  roomLogs.delete(roomId);
   try {
     fs.rmSync(messageLogPath(roomId), { force: true });
   } catch (err) {
-    log('warn', '删除房间消息日志失败', { roomId, error: err.message });
+    throw new Error(`删除消息日志失败：${err.message}`);
   }
+  roomLogs.delete(roomId);
+  clearUnreadCache(roomId);
+  deletePendingState(roomId);
+  for (const key of [...readCursors.keys()]) {
+    if (key.endsWith(`\0${roomId}`)) {
+      readCursors.delete(key);
+    }
+  }
+  saveCursors();
   return count;
+}
+
+/** 通知房间成员：该房间消息已被清空，客户端应丢弃本地缓存并重置同步游标 */
+function broadcastRoomPurge(roomId) {
+  const room = rooms.get(roomId);
+  if (!room) {
+    return;
+  }
+  const payload = {
+    v: RELAY_VERSION,
+    kind: 'room',
+    id: `purge-${++seq}`,
+    from: 'server',
+    to: '*',
+    ts: Date.now(),
+    op: 'purged',
+    payload: { roomId },
+  };
+  const text = JSON.stringify(payload);
+  for (const member of room.members) {
+    const ws = peers.get(member);
+    if (ws && ws.readyState === ws.OPEN) {
+      ws.send(text);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,6 +1705,8 @@ function roomSummary(room, viewerId, isAdmin) {
       unread: countUnread(room, viewerId),
       mustReply: countMustReply(room, viewerId),
       awaiting: countAwaiting(room, viewerId),
+      /** 本设备在该房间的已读游标：客户端用它区分“未读”与“未同步” */
+      readSeq: readCursorOf(viewerId, room.id),
     } : {}),
     messageCount: logData.messages.length,
     assetCount: listAssets(room.id).length,
@@ -1615,17 +1894,23 @@ function handleRoomMessage(ws, id, env) {
     rejectEnvelope(ws, env, '消息正文为空');
     return;
   }
-  const record = appendMessageRecord(room, {
-    id: messageId,
-    text,
-    snippet: env.snippet,
-    snippetLanguage: env.snippetLanguage,
-    intent,
-    mentions,
-    replyTo,
-    assetRefs,
-    kind: 'message',
-  }, id);
+  let record;
+  try {
+    record = appendMessageRecord(room, {
+      id: messageId,
+      text,
+      snippet: env.snippet,
+      snippetLanguage: env.snippetLanguage,
+      intent,
+      mentions,
+      replyTo,
+      assetRefs,
+      kind: 'message',
+    }, id);
+  } catch (err) {
+    rejectEnvelope(ws, env, `消息未保存：${err.message}`);
+    return;
+  }
   const deliveredTo = [...room.members].filter(member => member !== id && peers.has(member));
   const offlineMembers = [...room.members].filter(member => member !== id && !peers.has(member));
   sendAck(ws, env, { roomId: room.id, seq: record.seq, ts: record.ts, deliveredTo, offlineMembers });
@@ -1639,7 +1924,7 @@ function handleRoomMessage(ws, id, env) {
   });
 }
 
-/** 房间同步：按每设备已读游标返回增量消息与资产 */
+/** 房间同步：按客户端游标返回增量消息与资产 */
 function handleRoomSync(ws, id, env) {
   const req = env.payload && typeof env.payload === 'object' ? env.payload : {};
   const cursors = req.cursors && typeof req.cursors === 'object' ? req.cursors : {};
@@ -1651,14 +1936,19 @@ function handleRoomSync(ws, id, env) {
     const rawCursor = Number(cursors[room.id]);
     const afterSeq = Number.isInteger(rawCursor) && rawCursor > 0 ? rawCursor : 0;
     const logData = roomLog(room.id);
-    const messages = (afterSeq > 0
-      ? logData.messages.filter(msg => msg.seq > afterSeq).slice(0, MESSAGE_PAGE_LIMIT)
-      : logData.messages.slice(-MESSAGE_PAGE_LIMIT)
-    ).map(publicMessage);
+    const start = afterSeq > 0 ? firstMessageAfterSeq(logData.messages, afterSeq) : Math.max(0, logData.messages.length - MESSAGE_PAGE_LIMIT);
+    const rows = afterSeq > 0
+      ? logData.messages.slice(start, start + MESSAGE_PAGE_LIMIT)
+      : logData.messages.slice(-MESSAGE_PAGE_LIMIT);
+    const fullLastSeq = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0;
+    const pageLastSeq = rows.length > 0 ? rows[rows.length - 1].seq : Math.min(afterSeq, fullLastSeq);
     roomsOut.push({
       room: roomSummary(room, id, ws.isAdmin === true),
-      lastSeq: logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0,
-      messages,
+      // 只报告本页实际覆盖到的 seq：否则客户端会把未返回的消息当成“已同步”而跳过
+      lastSeq: pageLastSeq,
+      messages: rows.map(publicMessage),
+      hasMoreAfter: rows.length > 0 && pageLastSeq < fullLastSeq,
+      hasMoreBefore: rows.length > 0 && rows[0].seq > 1,
       assets: listAssets(room.id),
     });
   }
@@ -1683,18 +1973,21 @@ function handleRoomHistory(ws, id, env) {
   const beforeSeq = Number(req.beforeSeq) || 0;
   let rows;
   if (afterSeq > 0) {
-    rows = logData.messages.filter(msg => msg.seq > afterSeq).slice(0, limit);
+    const start = firstMessageAfterSeq(logData.messages, afterSeq);
+    rows = logData.messages.slice(start, start + limit);
   } else if (beforeSeq > 0) {
-    rows = logData.messages.filter(msg => msg.seq < beforeSeq).slice(-limit);
+    const end = firstMessageAtOrAfterSeq(logData.messages, beforeSeq);
+    rows = logData.messages.slice(Math.max(0, end - limit), end);
   } else {
     rows = logData.messages.slice(-limit);
   }
-  const lastSeq = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0;
+  const fullLastSeq = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0;
+  const pageLastSeq = rows.length > 0 ? rows[rows.length - 1].seq : 0;
   controlResult(ws, env, 'room', true, {
     roomId: room.id,
     messages: rows.map(publicMessage),
-    lastSeq,
-    hasMoreAfter: rows.length > 0 && rows[rows.length - 1].seq < lastSeq,
+    lastSeq: pageLastSeq,
+    hasMoreAfter: rows.length > 0 && pageLastSeq < fullLastSeq,
     hasMoreBefore: rows.length > 0 && rows[0].seq > 1,
     assets: listAssets(room.id),
     room: roomSummary(room, id, ws.isAdmin === true),
@@ -1715,9 +2008,16 @@ function handleRoomRead(ws, id, env) {
   }
   const seqNo = Math.max(Number(req.seq) || 0, 0);
   const key = `${id}\0${room.id}`;
-  if (seqNo > (readCursors.get(key) || 0)) {
+  const previous = readCursors.get(key) || 0;
+  if (seqNo > previous) {
     readCursors.set(key, seqNo);
-    saveCursors();
+    try {
+      saveCursors();
+    } catch (err) {
+      readCursors.set(key, previous);
+      controlResult(ws, env, 'room', false, undefined, `已读游标未保存：${err.message}`);
+      return;
+    }
   }
   controlResult(ws, env, 'room', true, {
     roomId: room.id,
@@ -1880,7 +2180,7 @@ function handleAssetOp(ws, id, env) {
       case 'list': {
         controlResult(ws, env, 'asset', true, {
           roomId: room.id,
-          assets: listAssets(room.id, ws.isAdmin === true && req.includeRevoked === true),
+          assets: listAssets(room.id, req.includeRevoked === true),
         });
         return;
       }
@@ -1946,7 +2246,7 @@ function handleAssetOp(ws, id, env) {
   }
 }
 
-/** 清理超时未完成的上传 */
+/** 清理超时未完成的上传（含重启后遗留、内存表里已不存在的 .part） */
 function cleanupUploads() {
   const now = Date.now();
   for (const [uploadId, upload] of [...uploads.entries()]) {
@@ -1958,6 +2258,25 @@ function cleanupUploads() {
       }
       uploads.delete(uploadId);
     }
+  }
+  try {
+    const dir = path.join(FILES_DIR, '.uploads');
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith('.part')) {
+        continue;
+      }
+      const full = path.join(dir, name);
+      try {
+        const stat = fs.statSync(full);
+        if (now - stat.mtimeMs > ASSET_UPLOAD_IDLE_MS) {
+          fs.rmSync(full, { force: true });
+        }
+      } catch {
+        // 单个文件失败不影响其它清理
+      }
+    }
+  } catch {
+    // .uploads 不存在或不可读：没有需要清理的遗留分片
   }
 }
 
@@ -2436,18 +2755,21 @@ function handleAdminOp(ws, id, env) {
       const beforeSeq = Number(req.beforeSeq) || 0;
       let rows;
       if (afterSeq > 0) {
-        rows = logData.messages.filter(msg => msg.seq > afterSeq).slice(0, limit);
+        const start = firstMessageAfterSeq(logData.messages, afterSeq);
+        rows = logData.messages.slice(start, start + limit);
       } else if (beforeSeq > 0) {
-        rows = logData.messages.filter(msg => msg.seq < beforeSeq).slice(-limit);
+        const end = firstMessageAtOrAfterSeq(logData.messages, beforeSeq);
+        rows = logData.messages.slice(Math.max(0, end - limit), end);
       } else {
         rows = logData.messages.slice(-limit);
       }
-      const lastSeq = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0;
+      const fullLastSeq = logData.messages.length > 0 ? logData.messages[logData.messages.length - 1].seq : 0;
+      const pageLastSeq = rows.length > 0 ? rows[rows.length - 1].seq : 0;
       controlResult(ws, env, 'admin', true, {
         roomId: room.id,
         messages: rows.map(publicMessage),
-        lastSeq,
-        hasMoreAfter: rows.length > 0 && rows[rows.length - 1].seq < lastSeq,
+        lastSeq: pageLastSeq,
+        hasMoreAfter: rows.length > 0 && pageLastSeq < fullLastSeq,
         hasMoreBefore: rows.length > 0 && rows[0].seq > 1,
       });
       return;
@@ -2470,10 +2792,15 @@ function handleAdminOp(ws, id, env) {
         fail('房间不存在');
         return;
       }
-      const count = purgeRoomMessagesOnly(room.id);
-      log('warn', `管理员 ${id} 清空房间「${room.name}」的消息`, { roomId: room.id, count });
-      controlResult(ws, env, 'admin', true, { roomId: room.id, count });
-      touchRooms();
+      try {
+        const count = purgeRoomMessagesOnly(room.id);
+        broadcastRoomPurge(room.id);
+        log('warn', `管理员 ${id} 清空房间「${room.name}」的消息`, { roomId: room.id, count });
+        controlResult(ws, env, 'admin', true, { roomId: room.id, count });
+        touchRooms();
+      } catch (err) {
+        fail(`清空消息失败：${err.message}`);
+      }
       return;
     }
     case 'asset-purge': {
@@ -2483,10 +2810,14 @@ function handleAdminOp(ws, id, env) {
         fail('资产不存在');
         return;
       }
-      deleteAsset(asset, id);
-      log('warn', `管理员 ${id} 清理资产`, { assetId, roomId: asset.roomId });
-      controlResult(ws, env, 'admin', true, { assetId, roomId: asset.roomId });
-      touchRooms();
+      try {
+        purgeAsset(asset, id);
+        log('warn', `管理员 ${id} 清理资产`, { assetId, roomId: asset.roomId });
+        controlResult(ws, env, 'admin', true, { assetId, roomId: asset.roomId });
+        touchRooms();
+      } catch (err) {
+        fail(`清理资产失败：${err.message}`);
+      }
       return;
     }
     case 'kick': {
@@ -2673,17 +3004,34 @@ function handleAdminOp(ws, id, env) {
         fail('房间不存在');
         return;
       }
+      // 先把房间删除持久化，再清理依赖数据：否则崩溃后 rooms.json 会把空房间恢复出来
       rooms.delete(room.id);
-      const removedMemories = purgeRoomMemories(room.id);
-      const purged = purgeRoomData(room.id);
-      saveState();
+      if (!saveState()) {
+        rooms.set(room.id, room);
+        fail('房间状态写入失败，解散未生效');
+        return;
+      }
+      let removedMemories = 0;
+      let purged = { messages: 0, assets: 0 };
+      let cleanupError = '';
+      try {
+        removedMemories = purgeRoomMemories(room.id);
+        purged = purgeRoomData(room.id);
+      } catch (err) {
+        cleanupError = err.message;
+        log('error', '房间已解散，但清理依赖数据失败', { roomId: room.id, error: err.message });
+      }
       if (removedMemories > 0) {
         saveMemory();
       }
       log('warn', `管理员 ${id} 解散房间「${room.name}」`, {
-        roomId: room.id, total: rooms.size, removedMemories, ...purged,
+        roomId: room.id, total: rooms.size, removedMemories, ...purged, cleanupError: cleanupError || undefined,
       });
-      controlResult(ws, env, 'admin', true, { roomId: room.id, ...purged });
+      controlResult(ws, env, 'admin', true, {
+        roomId: room.id,
+        ...purged,
+        ...(cleanupError ? { warning: cleanupError } : {}),
+      });
       touchRooms();
       return;
     }

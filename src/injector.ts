@@ -62,8 +62,18 @@ export class Injector {
       log('[inject] 收到缺少 roomId/seq 的房间消息，已忽略');
       return;
     }
+    await this.handleSyncedMessage(msg);
+  }
+
+  /**
+   * 房间消息的统一入口：实时广播与重连同步都走这里。
+   * 先按 id 去重写入缓存，再决定是否自动注入（只对 @我 / 对我的回复）。
+   */
+  async handleSyncedMessage(msg: RoomMessage, alreadyStored = false): Promise<void> {
     // 中继广播会包含自己发出的消息：先记缓存（按 id 去重），但不注入自己的消息
-    await this.store.appendMessage(msg);
+    if (!alreadyStored) {
+      await this.store.appendMessage(msg);
+    }
     log(`[inject] 房间消息 seq=${msg.seq} from=${msg.from}（@ ${msg.mentions?.length ?? 0} 人，回复 ${msg.replyTo ?? '(无)'}，类型 ${msg.kind}）`);
     if (msg.from === this.store.config.identity.id) {
       return;
@@ -202,6 +212,8 @@ export class Injector {
       lines.join('\n'),
       isTask ? '任务' : flags.mentioned ? '消息' : flags.isReplyToMe ? '回复' : '通知',
       canExecute ? this.writeBoundaryFile : this.boundaryFile,
+      // 只有“已授权的写任务”才进入 agent；其余不可信消息使用只读 ask 模式
+      canExecute ? 'agent' : 'ask',
     );
   }
 
@@ -218,16 +230,16 @@ export class Injector {
         `[房间文件取消共享] 房间「${roomName}」，来自 ${this.profileLine(msg.from)}，asset_id = ${ids || '(未知)'}。`,
         '该文件之后不能再下载；这是通知类事件，不要求回复。',
       ];
-    await this.openChat(lines.join('\n'), '文件通知', this.boundaryFile);
+    await this.openChat(lines.join('\n'), '文件通知', this.boundaryFile, 'ask');
   }
 
   /** 打开 Copilot Chat 并提交注入内容；boundary 为该次注入附带的通信约定文件 */
-  private async openChat(prompt: string, label: string, boundary?: vscode.Uri): Promise<void> {
+  private async openChat(prompt: string, label: string, boundary?: vscode.Uri, mode: 'ask' | 'agent' = 'ask'): Promise<void> {
     const attachFiles = boundary ? [boundary] : undefined;
     try {
       await vscode.commands.executeCommand('workbench.action.chat.open', {
         query: prompt,
-        mode: 'agent',
+        mode,
         ...(attachFiles ? { attachFiles } : {}),
       });
       log(`[inject] 已把房间${label}注入 Copilot Chat${attachFiles ? '（附带通信约定）' : ''}`);

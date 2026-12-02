@@ -141,6 +141,7 @@ export class RelayTransport implements Transport {
       });
     }
     const env = makeEnvelope({
+      ...(input.id ? { id: input.id } : {}),
       kind: 'message',
       from: this.myRelayId(),
       to: 'server',
@@ -455,6 +456,15 @@ export class RelayTransport implements Transport {
     if (!isEnvelope(parsed)) {
       return;
     }
+    // 管理员清空房间消息：中继主动推送，需要丢弃本地缓存并重置同步游标
+    if (parsed.kind === 'room' && parsed.op === 'purged') {
+      const roomId = typeof parsed.payload?.roomId === 'string' ? parsed.payload.roomId : '';
+      if (roomId) {
+        log(`[relay] 房间 ${roomId} 的消息已被管理员清空，丢弃本地缓存`);
+        void this.store.clearRoomMessages(roomId);
+      }
+      return;
+    }
     // 信任授权：既可能是对 report 的应答（按 id 关联），也可能是中继主动下发的"我被谁授权"
     if (parsed.kind === 'trust') {
       const resolveTrust = this.pending.get(parsed.id);
@@ -529,8 +539,16 @@ export class RelayTransport implements Transport {
       const rooms = Array.isArray(parsed.rooms) ? parsed.rooms : [];
       const categories = Array.isArray(parsed.categories) ? parsed.categories : [];
       log(`[relay] 房间列表更新：${rooms.length} 个房间、${categories.length} 个分类`);
+      const before = new Set(this.store.getRooms().filter(room => room.joined).map(room => room.id));
       this.store.setRooms(rooms);
       this.store.setCategories(categories);
+      const after = new Set(rooms.filter(room => room.joined).map(room => room.id));
+      for (const roomId of before) {
+        if (!after.has(roomId)) {
+          // 房间已解散或被移出：清掉本地时间线，避免残留
+          void this.store.clearRoomMessages(roomId);
+        }
+      }
       return;
     }
     if (parsed.kind === 'error') {

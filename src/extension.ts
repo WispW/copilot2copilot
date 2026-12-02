@@ -73,34 +73,65 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (!transport) {
       return;
     }
-    const result = await transport.syncRooms(store.getCursors());
+    const before = store.getCursors();
+    const result = await transport.syncRooms(before);
     if (!result.ok) {
       log(`[relay] 同步房间失败：${result.error ?? '未知原因'}`);
       return;
     }
     const payload = (result.env?.payload ?? {}) as {
-      rooms?: Array<{ room?: RoomSummary; lastSeq?: number; messages?: CachedMessage[] }>;
+      rooms?: Array<{
+        room?: RoomSummary;
+        lastSeq?: number;
+        messages?: CachedMessage[];
+      }>;
     };
     const messages: CachedMessage[] = [];
+    const cursors = new Map<string, number>();
     const roomMap = new Map<string, RoomSummary>(store.getRooms().map(room => [room.id, room]));
+    const returnedRooms = new Set<string>();
     for (const row of payload.rooms ?? []) {
-      if (row.room?.id) {
-        roomMap.set(row.room.id, row.room as RoomSummary);
+      const roomId = row.room?.id;
+      if (!roomId) {
+        continue;
+      }
+      returnedRooms.add(roomId);
+      roomMap.set(roomId, row.room as RoomSummary);
+      const lastSeq = Number(row.lastSeq);
+      if (Number.isFinite(lastSeq)) {
+        // 中继序号回退（房间消息被 purge 后重新从 1 开始）：清掉本地缓存与同步游标
+        if (lastSeq < (before[roomId] ?? 0)) {
+          await store.clearRoomMessages(roomId);
+        }
+        cursors.set(roomId, lastSeq);
       }
       if (Array.isArray(row.messages)) {
         messages.push(...row.messages);
       }
-      if (row.room?.id && Number.isFinite(Number(row.lastSeq))) {
-        store.setCursor(row.room.id, Number(row.lastSeq));
+    }
+    // 已解散/被移出、不再出现在同步结果里的房间：清掉本地缓存
+    for (const room of store.getRooms()) {
+      if (room.joined && !returnedRooms.has(room.id)) {
+        await store.clearRoomMessages(room.id);
       }
+    }
+    const existingIds = new Set(store.listMessages(5000).map(item => item.id));
+    const fresh = messages.filter(item => !existingIds.has(item.id));
+    // 先落消息，再落游标：中途退出不会留下“游标已过、消息未存”的空洞
+    if (messages.length > 0) {
+      await store.upsertMessages(messages);
+    }
+    for (const [roomId, seq] of cursors) {
+      store.setCursor(roomId, seq);
     }
     if (roomMap.size > 0) {
       store.setRooms([...roomMap.values()]);
     }
-    if (messages.length > 0) {
-      await store.upsertMessages(messages);
+    log(`[relay] 房间同步完成：${messages.length} 条消息（新增 ${fresh.length} 条）`);
+    // 断线期间收到的 @ / 回复也要按无人值守规则处理
+    for (const msg of fresh) {
+      await injector.handleSyncedMessage(msg, true);
     }
-    log(`[relay] 房间同步完成：${messages.length} 条消息`);
   };
 
   const restart = async (): Promise<void> => {

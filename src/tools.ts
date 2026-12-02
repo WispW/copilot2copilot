@@ -5,7 +5,7 @@ import { AssetHub } from './assets';
 import { log } from './logger';
 import { notify } from './notify';
 import { MemoryEntry, RoomMessage, RoomSummary } from './protocol';
-import { Store } from './store';
+import { colleagueEnabled, Store } from './store';
 import { Transport } from './transport/types';
 
 function json(value: unknown): vscode.LanguageModelToolResult {
@@ -56,6 +56,13 @@ function normalizeMentions(store: Store, room: RoomSummary, raw: unknown, intent
   if (unknown) {
     throw new Error(`被 @ 的成员 ${unknown} 不在房间「${room.name}」中。`);
   }
+  const disabled = list.find(member => {
+    const colleague = store.findColleague(member);
+    return colleague && !colleagueEnabled(colleague);
+  });
+  if (disabled) {
+    throw new Error(`被 @ 的成员 ${disabled} 已被本机停用，不能作为发送目标。请先在「成员」页启用它，或改为 @ 其他成员。`);
+  }
   if (intent === 'task' && list.length !== 1) {
     throw new Error('写任务必须恰好 @ 一位成员：被 @ 的人负责执行并回复。');
   }
@@ -74,15 +81,16 @@ interface WaitState {
   mode: 'all' | 'any';
   replies: Map<string, RoomMessage>;
   pending: Set<string>;
+  done: boolean;
   finish(timedOut: boolean): void;
 }
 
 /**
  * 等待某条消息的有效回复：只有被 @ 的成员发来的、且 replyTo 指向该消息的回复才算数。
- * 回复不会继承原消息的 @；要对方继续回答，必须在新回复里显式 @。
+ * 同一条消息可以同时有多个等待者（并发工具调用），回复到达时会全部唤醒。
  */
 export class ReplyWaiter {
-  private readonly waiters = new Map<string, WaitState>();
+  private readonly waiters = new Map<string, Set<WaitState>>();
 
   waitFor(
     messageId: string,
@@ -95,43 +103,83 @@ export class ReplyWaiter {
     const expected = [...new Set(mentioned)];
     const replies = new Map<string, RoomMessage>();
     for (const reply of initial?.replies ?? []) {
-      replies.set(reply.from, reply);
+      // 未被 @ 的成员回复不能算作有效回复
+      if (expected.includes(reply.from)) {
+        replies.set(reply.from, reply);
+      }
     }
-    const pending = new Set(initial?.pendingMembers ?? expected);
+    const pending = new Set((initial?.pendingMembers ?? expected).filter(member => expected.includes(member)));
     for (const from of replies.keys()) {
       pending.delete(from);
     }
     return new Promise<WaitOutcome>(resolve => {
-      let done = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let sub: vscode.Disposable | undefined;
+      let state: WaitState;
       const finish = (timedOut: boolean): void => {
-        if (done) {
+        if (state.done) {
           return;
         }
-        done = true;
+        state.done = true;
         if (timer) {
           clearTimeout(timer);
         }
         sub?.dispose();
-        if (this.waiters.get(messageId) === state) {
-          this.waiters.delete(messageId);
+        const set = this.waiters.get(messageId);
+        if (set) {
+          set.delete(state);
+          if (set.size === 0) {
+            this.waiters.delete(messageId);
+          }
         }
         resolve({
-          replies: [...replies.values()].sort((a, b) => a.seq - b.seq),
-          pendingMembers: [...pending],
+          replies: [...state.replies.values()].sort((a, b) => a.seq - b.seq),
+          pendingMembers: [...state.pending],
           timedOut,
         });
       };
-      const state: WaitState = { expected, mode, replies, pending, finish };
-      if (pending.size === 0 || (mode === 'any' && replies.size > 0)) {
+      state = { expected, mode, replies, pending, done: false, finish };
+      if (state.pending.size === 0 || (mode === 'any' && state.replies.size > 0)) {
         finish(false);
         return;
       }
-      this.waiters.set(messageId, state);
+      let set = this.waiters.get(messageId);
+      if (!set) {
+        set = new Set();
+        this.waiters.set(messageId, set);
+      }
+      set.add(state);
       timer = setTimeout(() => finish(true), Math.max(timeoutMs, 1000));
       sub = token?.onCancellationRequested(() => finish(true));
     });
+  }
+
+  /**
+   * 用中继的权威状态修正等待者：查询 messageInfo 与注册等待者之间到达的回复不能丢。
+   * 只会采纳 expected（原消息被 @ 成员）的回复。
+   */
+  seed(messageId: string, info: { replies?: RoomMessage[]; pendingMembers?: string[] }): boolean {
+    const set = this.waiters.get(messageId);
+    if (!set) {
+      return false;
+    }
+    for (const state of [...set]) {
+      for (const reply of info.replies ?? []) {
+        if (state.expected.includes(reply.from)) {
+          state.replies.set(reply.from, reply);
+        }
+      }
+      if (Array.isArray(info.pendingMembers)) {
+        state.pending = new Set(info.pendingMembers.filter(member => state.expected.includes(member)));
+      }
+      for (const from of state.replies.keys()) {
+        state.pending.delete(from);
+      }
+      if (!state.done && (state.pending.size === 0 || (state.mode === 'any' && state.replies.size > 0))) {
+        state.finish(false);
+      }
+    }
+    return true;
   }
 
   /** 收到房间消息时调用；命中等待中的请求并计入有效回复则返回 true */
@@ -139,20 +187,76 @@ export class ReplyWaiter {
     if (!msg.replyTo) {
       return false;
     }
-    const state = this.waiters.get(msg.replyTo);
-    if (!state) {
+    const set = this.waiters.get(msg.replyTo);
+    if (!set) {
       return false;
     }
-    if (!state.expected.includes(msg.from)) {
-      return false;
+    let matched = false;
+    for (const state of [...set]) {
+      if (!state.expected.includes(msg.from)) {
+        continue;
+      }
+      matched = true;
+      state.replies.set(msg.from, msg);
+      state.pending.delete(msg.from);
+      if (!state.done && (state.pending.size === 0 || (state.mode === 'any' && state.replies.size > 0))) {
+        state.finish(false);
+      }
     }
-    state.replies.set(msg.from, msg);
-    state.pending.delete(msg.from);
-    if (state.pending.size === 0 || (state.mode === 'any' && state.replies.size > 0)) {
-      state.finish(false);
-    }
-    return true;
+    return matched;
   }
+}
+
+/**
+ * 等待某条消息的回复：
+ * 1) 先注册等待者，避免 messageInfo 查询与注册之间的回复丢失；
+ * 2) 查询中继权威状态后 seed 修正；
+ * 3) 超时后再查一次：成员可能已离开/被移出，relay 已清除其回复义务。
+ */
+async function waitForMessageReplies(
+  transport: Transport,
+  waiters: ReplyWaiter,
+  messageId: string,
+  mentions: string[],
+  waitSec: number,
+  mode: 'all' | 'any',
+  token?: vscode.CancellationToken,
+): Promise<WaitOutcome> {
+  const outcomePromise = waiters.waitFor(messageId, mentions, waitSec * 1000, mode, token);
+  const info = await transport.messageInfo(messageId);
+  const infoData = info.ok
+    ? (info.env?.payload ?? {}) as { pendingMembers?: string[]; replies?: RoomMessage[] }
+    : {};
+  waiters.seed(messageId, {
+    pendingMembers: Array.isArray(infoData.pendingMembers) ? infoData.pendingMembers : mentions,
+    replies: Array.isArray(infoData.replies) ? infoData.replies : [],
+  });
+  const outcome = await outcomePromise;
+  if (!outcome.timedOut) {
+    return outcome;
+  }
+  // 超时后重新取权威状态：成员退出/被移出后 relay 会清除其义务，不能继续按旧快照空等
+  const again = await transport.messageInfo(messageId);
+  if (!again.ok) {
+    return outcome;
+  }
+  const data = (again.env?.payload ?? {}) as { pendingMembers?: string[]; replies?: RoomMessage[] };
+  const replies = new Map<string, RoomMessage>();
+  for (const reply of outcome.replies) {
+    replies.set(reply.from, reply);
+  }
+  for (const reply of data.replies ?? []) {
+    if (mentions.includes(reply.from)) {
+      replies.set(reply.from, reply);
+    }
+  }
+  const pending = (Array.isArray(data.pendingMembers) ? data.pendingMembers : outcome.pendingMembers)
+    .filter(member => mentions.includes(member));
+  return {
+    replies: [...replies.values()].sort((a, b) => a.seq - b.seq),
+    pendingMembers: pending,
+    timedOut: pending.length > 0,
+  };
 }
 
 export interface ToolDeps {
@@ -164,6 +268,8 @@ export interface ToolDeps {
 
 interface SendInput {
   room?: string;
+  /** 重试时可复用上次失败的 message_id，作为中继幂等键 */
+  client_message_id?: string;
   /** 被 @ 的成员：非空 = 这些成员必须回复；空/缺省 = 通知类 */
   mentions?: string[];
   message: string;
@@ -232,6 +338,7 @@ export class SendMessageTool implements vscode.LanguageModelTool<SendInput> {
     }
     log(`[tool] send_message → 房间 ${room.name}（@ ${mentions.length} 人，意图=${intent}，等待=${input.wait_seconds ?? 0}s）`);
     const result = await transport.sendRoomMessage({
+      ...(input.client_message_id ? { id: input.client_message_id } : {}),
       roomId: room.id,
       text,
       ...(input.snippet ? { snippet: input.snippet, snippetLanguage: input.snippet_language } : {}),
@@ -239,7 +346,13 @@ export class SendMessageTool implements vscode.LanguageModelTool<SendInput> {
       ...(mentions.length > 0 ? { mentions } : {}),
     });
     if (!result.ok) {
-      throw new Error(`消息未发送：${result.error ?? '中继拒绝'}`);
+      return json({
+        status: 'failed',
+        message_id: result.messageId || input.client_message_id,
+        room: { id: room.id, name: room.name },
+        error: result.error ?? '中继拒绝',
+        hint: '若消息可能已被中继保存（超时/断线），请带相同的 client_message_id 重试：中继会返回原来的 seq，不会重复入库。',
+      });
     }
     const local: RoomMessage = {
       id: result.messageId,
@@ -285,20 +398,14 @@ export class SendMessageTool implements vscode.LanguageModelTool<SendInput> {
         hint: `已 @ ${mentions.join('、')}，默认不等待。需要答案时用 talk2copilot_wait_reply（request_id="${result.messageId}"）。`,
       });
     }
-    const info = await transport.messageInfo(result.messageId);
-    const infoData = info.ok
-      ? (info.env?.payload ?? {}) as { pendingMembers?: string[]; replies?: RoomMessage[] }
-      : {};
-    const outcome = await waiters.waitFor(
+    const outcome = await waitForMessageReplies(
+      transport,
+      waiters,
       result.messageId,
       mentions,
-      waitSec * 1000,
+      waitSec,
       'all',
       token,
-      {
-        pendingMembers: Array.isArray(infoData.pendingMembers) ? infoData.pendingMembers : mentions,
-        replies: Array.isArray(infoData.replies) ? infoData.replies : [],
-      },
     );
     const status = outcome.pendingMembers.length === 0
       ? 'answered'
@@ -397,17 +504,20 @@ export class WaitReplyTool implements vscode.LanguageModelTool<WaitReplyInput> {
     const waitSec = Math.min(Math.max(Number(input.timeout_seconds) || store.config.behavior.waitTimeoutSec, 1), 180);
     const mode: 'all' | 'any' = input.wait_mode === 'any' ? 'any' : 'all';
     log(`[tool] wait_reply ${input.request_id}（模式=${mode}，${waitSec}s）`);
-    const outcome = await waiters.waitFor(
+    const outcome = await waitForMessageReplies(
+      transport,
+      waiters,
       input.request_id,
       mentions,
-      waitSec * 1000,
+      waitSec,
       mode,
       token,
-      { pendingMembers, replies },
     );
-    const status = outcome.pendingMembers.length === 0
+    const status = mode === 'any' && outcome.replies.length > 0
       ? 'answered'
-      : outcome.replies.length > 0 ? 'partial' : 'pending';
+      : outcome.pendingMembers.length === 0
+        ? 'answered'
+        : outcome.replies.length > 0 ? 'partial' : 'pending';
     return json({
       status,
       request_id: input.request_id,
@@ -431,6 +541,8 @@ export class WaitReplyTool implements vscode.LanguageModelTool<WaitReplyInput> {
 
 interface ReplyInput {
   room?: string;
+  /** 重试时可复用上次失败的 message_id，作为中继幂等键 */
+  client_message_id?: string;
   request_id: string;
   message: string;
   snippet?: string;
@@ -489,6 +601,7 @@ export class ReplyMessageTool implements vscode.LanguageModelTool<ReplyInput> {
     }
     log(`[tool] reply_message ${input.request_id} → 房间 ${room.name}（@ ${mentions.length} 人）`);
     const result = await transport.sendRoomMessage({
+      ...(input.client_message_id ? { id: input.client_message_id } : {}),
       roomId: room.id,
       text,
       ...(input.snippet ? { snippet: input.snippet, snippetLanguage: input.snippet_language } : {}),
@@ -497,7 +610,14 @@ export class ReplyMessageTool implements vscode.LanguageModelTool<ReplyInput> {
       ...(mentions.length > 0 ? { mentions } : {}),
     });
     if (!result.ok) {
-      throw new Error(`回复未发送：${result.error ?? '中继拒绝'}`);
+      return json({
+        status: 'failed',
+        message_id: result.messageId || input.client_message_id,
+        room: { id: room.id, name: room.name },
+        reply_to: input.request_id,
+        error: result.error ?? '中继拒绝',
+        hint: '若回复可能已被中继保存（超时/断线），请带相同的 client_message_id 重试。',
+      });
     }
     const local: RoomMessage = {
       id: result.messageId,
@@ -744,7 +864,14 @@ export class ListColleaguesTool implements vscode.LanguageModelTool<ListColleagu
       }
     }
     const colleagues = [...memberRooms.entries()]
-      .filter(([id]) => id !== mine)
+      .filter(([id]) => {
+        if (id === mine) {
+          return false;
+        }
+        const profile = store.findColleague(id);
+        // 已停用的成员不进入模型可见列表；未被本地登记的新成员仍保留（中继已校验房间 membership）
+        return !profile || colleagueEnabled(profile);
+      })
       .map(([id, roomNames]) => {
         const profile = store.findColleague(id);
         const online = transport?.isOnline(id) ?? false;
@@ -792,11 +919,11 @@ export class ListInboxTool implements vscode.LanguageModelTool<InboxInput> {
     const joined = targetRoom
       ? [targetRoom]
       : store.getRooms().filter(room => room.joined);
-    const cursors = store.getCursors();
     const rooms = joined
       .filter(room => !unreadOnly || (room.unread ?? 0) > 0)
       .map(room => {
-        const cursor = cursors[room.id] ?? 0;
+        // 已读游标来自中继（room.readSeq）；store.getCursors() 是“已同步”游标，不能用来判断未读
+        const cursor = room.readSeq ?? 0;
         const messages = store.messagesForRoom(room.id, 50)
           .filter(msg => !unreadOnly || (msg.seq > cursor && msg.from !== mine))
           .slice(-20)

@@ -598,6 +598,21 @@ export class Store {
     this.changeEmitter.fire();
   }
 
+  /** 只清空某个房间的缓存与同步游标（中继通知消息被 purge，或同步发现序号回退时使用） */
+  async clearRoomMessages(roomId: string): Promise<void> {
+    if (!roomId) {
+      return;
+    }
+    const before = this.items.length;
+    const hadCursor = this.cursors[roomId] !== undefined;
+    this.items = this.items.filter(item => item.roomId !== roomId);
+    delete this.cursors[roomId];
+    if (this.items.length !== before || hadCursor) {
+      this.persistHistory();
+      this.changeEmitter.fire();
+    }
+  }
+
   /** 每个房间只留最近 historyLimit 条，避免本地缓存无限增长（中继仍永久保留） */
   private trimCache(): void {
     const limit = Math.max(this.cfg.behavior.historyLimit, 20);

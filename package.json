@@ -112,6 +112,10 @@
                 "task"
               ],
               "description": "可选：ask（默认）= 只问信息；task = 请被 @ 的那一位执行写操作，必须恰好 @ 一人，且对方需已开启「可执行」。"
+            },
+            "client_message_id": {
+              "type": "string",
+              "description": "可选：客户端幂等键。发送超时后重试时传同一个值，中继不会重复建消息。"
             }
           },
           "required": [
@@ -189,6 +193,10 @@
               "type": "string",
               "enum": ["ask", "task"],
               "description": "可选：ask（默认）= 信息回复；task = 请被 @ 的那一位执行写操作（必须恰好 @ 一人）。"
+            },
+            "client_message_id": {
+              "type": "string",
+              "description": "可选：客户端幂等键。重试时传同一个值，中继不会重复建消息。"
             }
           },
           "required": [

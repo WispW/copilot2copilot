@@ -196,7 +196,7 @@ window.__ModuleLoader__.load({
       ]);
     }
 
-    function groupInbox(inbox) {
+    function groupInbox(inbox, me) {
       const groups = new Map();
       for (const item of inbox) {
         const roomId = item.roomId || '(未知房间)';
@@ -208,9 +208,18 @@ window.__ModuleLoader__.load({
         group.items.push(item);
         if ((item.at || 0) > (group.last.at || 0)) group.last = item;
         if (!item.mine && !item.read) group.unread += 1;
-        if (Array.isArray(item.mentions) && item.mentions.length > 0) group.mentions += 1;
+        if (Array.isArray(item.mentions) && item.mentions.includes(me)) group.mentions += 1;
       }
       return [...groups.values()].sort((a, b) => (b.last.at || 0) - (a.last.at || 0));
+    }
+
+    function markRoomRead(roomId, seq) {
+      if (!roomId || !seq) return;
+      void fetch('/copilot2copilot/room', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ op: 'read', payload: { roomId, seq } }),
+      });
     }
 
     function configDraft(config) {
@@ -1054,7 +1063,7 @@ window.__ModuleLoader__.load({
       ]);
     }
 
-    function InboxPage({ inbox, selectedPeer, onSelect, onBack }) {
+    function InboxPage({ inbox, me, selectedPeer, onSelect, onBack }) {
       if (selectedPeer) {
         const items = inbox
           .filter((item) => (item.roomId || '(未知房间)') === selectedPeer)
@@ -1094,7 +1103,7 @@ window.__ModuleLoader__.load({
         ]);
       }
 
-      const conversations = groupInbox(inbox);
+      const conversations = groupInbox(inbox, me);
       return h('div', { class: 'c2c-page' }, [
         h('p', { key: 'hint', class: 'c2c-hint' }, '按房间分组的会话时间线。被 @ 的成员必须回复；没有 @ 的消息是通知类，不产生待回复。'),
         conversations.length === 0
@@ -1103,7 +1112,7 @@ window.__ModuleLoader__.load({
             key: conv.roomId,
             class: 'c2c-conv',
             type: 'button',
-            onClick: () => onSelect(conv.roomId),
+            onClick: () => { markRoomRead(conv.roomId, conv.last.seq); onSelect(conv.roomId); },
           }, [
             h('div', { key: 'h', class: 'c2c-conv-head' }, [
               h('b', { key: 'p' }, conv.roomName),
@@ -1199,8 +1208,7 @@ window.__ModuleLoader__.load({
       const rooms = Array.isArray(state.rooms) ? state.rooms : [];
       const files = Array.isArray(state.files) ? state.files : [];
       // /state 的 inbox 只给最近 50 条，未读总数以 Host 按完整时间线统计的 state.unread 为准
-      const pageUnread = inbox.filter((item) => !item.mine && !item.read).length;
-      const unread = Math.max(Number(state.unread) || 0, pageUnread);
+      const unread = Number(state.unread) || 0;
       const joinedRooms = rooms.filter((room) => room.joined).length;
       const dirty = isDraftDirty(draft, state.config);
 
@@ -1397,6 +1405,7 @@ window.__ModuleLoader__.load({
               ? h(InboxPage, {
                 key: 'page',
                 inbox,
+                me: (state.self && state.self.id) || '',
                 selectedPeer,
                 onSelect: setSelectedPeer,
                 onBack: () => setSelectedPeer(''),

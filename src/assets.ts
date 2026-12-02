@@ -152,9 +152,17 @@ export class AssetHub {
   /** 按需下载到本地缓存；校验 sha256 后返回落盘路径 */
   async download(roomId: string, assetId: string, token?: vscode.CancellationToken): Promise<{ path: string; asset: RoomAsset }> {
     const transport = this.transport();
+    // asset_id 由中继签发；先做格式与路径双重校验，避免 ../ 之类把临时文件删到缓存外
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(assetId)) {
+      throw new Error('asset_id 格式不正确');
+    }
     const cache = path.join(this.cacheDir(), safeFileName(roomId));
     fs.mkdirSync(cache, { recursive: true });
-    const partPath = path.join(cache, `${assetId}.part`);
+    const cacheRoot = path.resolve(cache);
+    const partPath = path.resolve(cache, `${assetId}.part`);
+    if (!partPath.startsWith(`${cacheRoot}${path.sep}`)) {
+      throw new Error('asset_id 越出缓存目录');
+    }
     fs.rmSync(partPath, { force: true });
     const fd = fs.openSync(partPath, 'wx', 0o600);
     let asset: RoomAsset | undefined;

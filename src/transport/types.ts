@@ -32,6 +32,8 @@ export interface MemoryChange {
 
 /** 发送一条房间消息的入参 */
 export interface SendRoomMessageInput {
+  /** 可复用的幂等键：重试同一条消息时传入上次的 message_id */
+  id?: string;
   roomId: string;
   text: string;
   snippet?: string;

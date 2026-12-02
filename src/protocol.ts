@@ -62,6 +62,8 @@ export interface RoomSummary {
   mustReply?: number;
   /** 我发出、还有被 @ 成员未回复的消息数 */
   awaiting?: number;
+  /** 本设备在该房间的已读游标（中继权威） */
+  readSeq?: number;
   /** 房间内消息总数（永久保留；管理页统计用） */
   messageCount?: number;
   /** 房间内未撤销资产数 */

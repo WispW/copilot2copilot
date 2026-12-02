@@ -116,6 +116,7 @@ export function apply(ctx, config = {}) {
     connectedAt: 0,
     files: [],
     cursors: {},
+    readCursors: {},
   };
 
   /** requestId -> { resolve, timer } for control-plane requests */
@@ -156,9 +157,11 @@ export function apply(ctx, config = {}) {
   });
 
   function recountUnread() {
-    state.unread = state.inbox.filter((item) => !item.mine && !item.read).length;
-    state.mustReply = state.rooms.reduce((sum, room) => sum + (room.mustReply || 0), 0);
-    state.awaiting = state.rooms.reduce((sum, room) => sum + (room.awaiting || 0), 0);
+    // 未读/待回复以中继房间摘要为准；本地 inbox 有 200 条上限，不能用来算总数
+    const joined = state.rooms.filter(room => room.joined);
+    state.unread = joined.reduce((sum, room) => sum + (room.unread || 0), 0);
+    state.mustReply = joined.reduce((sum, room) => sum + (room.mustReply || 0), 0);
+    state.awaiting = joined.reduce((sum, room) => sum + (room.awaiting || 0), 0);
   }
 
   function setStatus(status, detail) {
@@ -234,7 +237,9 @@ export function apply(ctx, config = {}) {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return Promise.resolve({ ok: false, error: '未连接中继', messageId: '', roomId });
     }
-    const id = makeId('dsh');
+    const id = typeof input.id === 'string' && input.id.trim()
+      ? input.id.trim()
+      : makeId('dsh');
     const env = {
       v: PROTOCOL_VERSION,
       kind: 'message',
@@ -290,6 +295,50 @@ export function apply(ctx, config = {}) {
     };
   }
 
+  function finishWaiter(waiter, timedOut) {
+    if (waiter.done) {
+      return;
+    }
+    waiter.done = true;
+    if (waiter.timer) {
+      clearTimeout(waiter.timer);
+    }
+    const set = replyWaiters.get(waiter.requestId);
+    if (set) {
+      set.delete(waiter);
+      if (set.size === 0) {
+        replyWaiters.delete(waiter.requestId);
+      }
+    }
+    const pending = [...waiter.pending];
+    const answered = waiter.mode === 'any'
+      ? waiter.replies.size > 0
+      : pending.length === 0;
+    waiter.resolve({
+      status: answered ? 'answered' : waiter.replies.size > 0 ? 'partial' : 'pending',
+      replies: [...waiter.replies.values()],
+      pending_members: pending,
+      timed_out: Boolean(timedOut) && !answered,
+    });
+  }
+
+  function seedWaiter(waiter, payload) {
+    for (const reply of payload?.replies || []) {
+      if (waiter.expected.includes(reply.from)) {
+        waiter.replies.set(reply.from, reply);
+      }
+    }
+    if (Array.isArray(payload?.pendingMembers)) {
+      waiter.pending = new Set(payload.pendingMembers.filter(member => waiter.expected.includes(member)));
+    }
+    for (const from of waiter.replies.keys()) {
+      waiter.pending.delete(from);
+    }
+    if (!waiter.done && (waiter.pending.size === 0 || (waiter.mode === 'any' && waiter.replies.size > 0))) {
+      finishWaiter(waiter, false);
+    }
+  }
+
   function pushRoomEntry(entry) {
     if (state.inbox.some(item => item.id === entry.id)) {
       return;
@@ -298,25 +347,32 @@ export function apply(ctx, config = {}) {
     if (state.inbox.length > MAX_INBOX) {
       state.inbox.length = MAX_INBOX;
     }
+    if (!entry.mine) {
+      const room = state.rooms.find(item => item.id === entry.roomId);
+      if (room) {
+        room.unread = (room.unread || 0) + 1;
+        if (Array.isArray(entry.mentions) && entry.mentions.includes(self().id)) {
+          room.mustReply = (room.mustReply || 0) + 1;
+        }
+      }
+    }
     recountUnread();
     if (entry.kind === 'asset-share' || entry.kind === 'asset-revoke') {
       void refreshAssets(entry.roomId);
     }
     // 唤醒等待中的 wait：只有被 @ 的成员发来的回复才算
     if (entry.replyTo) {
-      const waiter = replyWaiters.get(entry.replyTo);
-      if (waiter && waiter.expected.includes(entry.from)) {
-        waiter.replies.set(entry.from, entry);
-        waiter.pending.delete(entry.from);
-        if (waiter.pending.size === 0 || (waiter.mode === 'any' && waiter.replies.size > 0)) {
-          clearTimeout(waiter.timer);
-          replyWaiters.delete(entry.replyTo);
-          waiter.resolve({
-            status: waiter.pending.size === 0 ? 'answered' : 'partial',
-            replies: [...waiter.replies.values()],
-            pending_members: [...waiter.pending],
-            timed_out: false,
-          });
+      const set = replyWaiters.get(entry.replyTo);
+      if (set) {
+        for (const waiter of [...set]) {
+          if (!waiter.expected.includes(entry.from)) {
+            continue;
+          }
+          waiter.replies.set(entry.from, entry);
+          waiter.pending.delete(entry.from);
+          if (waiter.pending.size === 0 || (waiter.mode === 'any' && waiter.replies.size > 0)) {
+            finishWaiter(waiter, false);
+          }
         }
       }
     }
@@ -329,8 +385,15 @@ export function apply(ctx, config = {}) {
     }
     const message = info.payload?.message;
     const expected = Array.isArray(message?.mentions) ? message.mentions : [];
-    const pending = new Set(Array.isArray(info.payload?.pendingMembers) ? info.payload.pendingMembers : expected);
-    const replies = new Map((Array.isArray(info.payload?.replies) ? info.payload.replies : []).map(reply => [reply.from, reply]));
+    const pending = new Set(
+      (Array.isArray(info.payload?.pendingMembers) ? info.payload.pendingMembers : expected)
+        .filter(member => expected.includes(member)),
+    );
+    const replies = new Map(
+      (Array.isArray(info.payload?.replies) ? info.payload.replies : [])
+        .filter(reply => expected.includes(reply.from))
+        .map(reply => [reply.from, reply]),
+    );
     for (const from of replies.keys()) {
       pending.delete(from);
     }
@@ -341,16 +404,37 @@ export function apply(ctx, config = {}) {
       return { status: 'answered', replies: [...replies.values()], pending_members: [...pending], timed_out: false };
     }
     return new Promise(resolve => {
-      const timer = setTimeout(() => {
-        replyWaiters.delete(requestId);
-        resolve({
-          status: replies.size > 0 ? 'partial' : 'pending',
-          replies: [...replies.values()],
-          pending_members: [...pending],
-          timed_out: true,
-        });
+      const waiter = {
+        requestId,
+        expected,
+        pending,
+        replies,
+        mode,
+        done: false,
+        timer: undefined,
+        resolve,
+      };
+      let set = replyWaiters.get(requestId);
+      if (!set) {
+        set = new Set();
+        replyWaiters.set(requestId, set);
+      }
+      set.add(waiter);
+      // 先注册再复查，关闭“查到状态”与“注册等待者”之间的回复窗口
+      void controlOp('room', 'message', { messageId: requestId }).then(again => {
+        if (again.ok) {
+          seedWaiter(waiter, again.payload);
+        }
+      });
+      waiter.timer = setTimeout(async () => {
+        const again = await controlOp('room', 'message', { messageId: requestId });
+        if (again.ok) {
+          seedWaiter(waiter, again.payload);
+        }
+        if (!waiter.done) {
+          finishWaiter(waiter, true);
+        }
       }, Math.max(1, seconds) * 1000);
-      replyWaiters.set(requestId, { expected, pending, replies, mode, timer, resolve });
     });
   }
 
@@ -362,6 +446,15 @@ export function apply(ctx, config = {}) {
     for (const row of result.payload?.rooms ?? []) {
       const roomId = row.room?.id || '';
       const roomName = row.room?.name || roomNameOf(roomId);
+      const lastSeq = Number(row.lastSeq) || 0;
+      if (roomId && lastSeq < (state.cursors[roomId] || 0)) {
+        // 中继序号回退：房间消息被 purge 后重新从 1 开始，丢弃本地旧缓存
+        state.inbox = state.inbox.filter(item => item.roomId !== roomId);
+        state.readCursors[roomId] = 0;
+      }
+      if (row.room && Number.isFinite(row.room.readSeq)) {
+        state.readCursors[roomId] = Number(row.room.readSeq) || 0;
+      }
       for (const msg of row.messages ?? []) {
         pushRoomEntry({
           id: msg.id,
@@ -382,10 +475,19 @@ export function apply(ctx, config = {}) {
         });
       }
       if (roomId) {
-        state.cursors[roomId] = Number(row.lastSeq) || 0;
+        state.cursors[roomId] = lastSeq;
+        const room = state.rooms.find(item => item.id === roomId);
+        if (room && row.room) {
+          room.unread = Number(row.room.unread) || 0;
+          room.mustReply = Number(row.room.mustReply) || 0;
+          room.awaiting = Number(row.room.awaiting) || 0;
+          room.readSeq = Number(row.room.readSeq) || 0;
+          room.messageCount = Number(row.room.messageCount) || 0;
+        }
         void refreshAssets(roomId);
       }
     }
+    recountUnread();
   }
 
   function resolveJoinedRoom(raw) {
@@ -456,6 +558,9 @@ export function apply(ctx, config = {}) {
   }
 
   async function downloadAsset(roomId, assetId) {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(String(assetId || ''))) {
+      throw new Error('asset_id 格式不正确');
+    }
     const chunks = [];
     let offset = 0;
     let meta = null;
@@ -480,9 +585,13 @@ export function apply(ctx, config = {}) {
     if (digest !== meta.sha256) {
       throw new Error('sha256 校验失败，下载文件已丢弃');
     }
-    const dir = join(filesDir(), roomId);
+    const dir = join(filesDir(), safeFileName(roomId));
     mkdirSync(dir, { recursive: true });
     const filePath = join(dir, `${assetId}-${safeFileName(meta.name)}`);
+    const cacheRoot = resolve(filesDir());
+    if (!resolve(filePath).startsWith(`${cacheRoot}${sep}`)) {
+      throw new Error('asset_id 越出缓存目录');
+    }
     writeFileSync(filePath, body);
     const idx = state.files.findIndex(item => item.assetId === assetId);
     const entry = { ...meta, roomId, roomName: roomNameOf(roomId), path: filePath };
@@ -525,8 +634,50 @@ export function apply(ctx, config = {}) {
     const joined = new Set(state.rooms.filter(room => room.joined).map(room => room.id));
     state.inbox = state.inbox.filter(item => joined.has(item.roomId));
     state.files = state.files.filter(item => joined.has(item.roomId));
+    for (const room of state.rooms) {
+      if (room.joined && Number.isFinite(room.readSeq)) {
+        state.readCursors[room.id] = Number(room.readSeq) || 0;
+      }
+    }
     state.detail = describeRooms(state.rooms);
     recountUnread();
+  }
+
+  async function markRead(roomId, seq) {
+    if (!roomId) return { ok: false, error: '缺少房间' };
+    const current = state.readCursors[roomId] || 0;
+    const target = Math.max(current, Number(seq) || 0);
+    if (target <= current) return { ok: true, payload: {} };
+    const result = await controlOp('room', 'read', { roomId, seq: target });
+    if (result.ok) {
+      state.readCursors[roomId] = target;
+      for (const item of state.inbox) {
+        if (item.roomId === roomId && !item.mine && (item.seq || 0) <= target) {
+          item.read = true;
+        }
+      }
+      const room = state.rooms.find(item => item.id === roomId);
+      if (room) {
+        room.readSeq = target;
+        const summary = result.payload?.room;
+        if (summary) {
+          room.unread = Number(summary.unread) || 0;
+          room.mustReply = Number(summary.mustReply) || 0;
+          room.awaiting = Number(summary.awaiting) || 0;
+        } else {
+          room.unread = state.inbox.filter(item =>
+            item.roomId === roomId && !item.mine && !item.read).length;
+          room.mustReply = state.inbox.filter(item =>
+            item.roomId === roomId
+            && !item.mine
+            && !item.read
+            && Array.isArray(item.mentions)
+            && item.mentions.includes(self().id)).length;
+        }
+      }
+      recountUnread();
+    }
+    return result;
   }
 
   // ── 文件通道：与扩展 src/files.ts 同一状态机 ──────────────────────────────
@@ -1251,6 +1402,23 @@ export function apply(ctx, config = {}) {
       }
       return;
     }
+    if (env.kind === 'room' && env.op === 'purged') {
+      const roomId = typeof env.payload?.roomId === 'string' ? env.payload.roomId : '';
+      if (roomId) {
+        state.inbox = state.inbox.filter(item => item.roomId !== roomId);
+        state.cursors[roomId] = 0;
+        state.readCursors[roomId] = 0;
+        const room = state.rooms.find(item => item.id === roomId);
+        if (room) {
+          room.unread = 0;
+          room.mustReply = 0;
+          room.awaiting = 0;
+          room.readSeq = 0;
+        }
+        recountUnread();
+      }
+      return;
+    }
     if (env.kind === 'room' || env.kind === 'memory' || env.kind === 'admin'
       || env.kind === 'trust' || env.kind === 'asset') {
       const waiter = pending.get(`ctl:${env.id}`);
@@ -1394,15 +1562,20 @@ export function apply(ctx, config = {}) {
       resolve({ ok: false, error: reason, messageId: id, roomId: '' });
     }
     messageAcks.clear();
-    for (const waiter of replyWaiters.values()) {
-      clearTimeout(waiter.timer);
-      waiter.resolve({
-        status: 'offline',
-        error: reason,
-        replies: [...waiter.replies.values()],
-        pending_members: [...waiter.pending],
-        timed_out: false,
-      });
+    for (const set of replyWaiters.values()) {
+      for (const waiter of [...set]) {
+        waiter.done = true;
+        if (waiter.timer) {
+          clearTimeout(waiter.timer);
+        }
+        waiter.resolve({
+          status: 'offline',
+          error: reason,
+          replies: [...waiter.replies.values()],
+          pending_members: [...waiter.pending],
+          timed_out: false,
+        });
+      }
     }
     replyWaiters.clear();
   }
@@ -1537,6 +1710,7 @@ export function apply(ctx, config = {}) {
         snippet: { type: 'string', description: 'Optional code snippet giving context.' },
         wait_seconds: { type: 'number', description: 'How long to wait for the mentioned members. 0/omitted returns immediately.' },
         intent: { type: 'string', enum: ['ask', 'task'], description: 'ask (default) = info; task = one mentioned member executes a write task.' },
+        client_message_id: { type: 'string', description: 'Optional idempotency key; retry with the same value to avoid duplicate messages.' },
       },
       required: ['message'],
       additionalProperties: false,
@@ -1558,6 +1732,7 @@ export function apply(ctx, config = {}) {
         snippet: args.snippet || '',
         intent,
         mentions,
+        id: args.client_message_id,
       });
       if (!ack.ok) return { status: 'failed', ...ack };
       if (mentions.length === 0) {
@@ -1604,6 +1779,7 @@ export function apply(ctx, config = {}) {
         snippet: { type: 'string', description: 'Optional code snippet.' },
         mentions: { type: 'array', items: { type: 'string' }, description: 'Members to @ for a new round; empty ends this round.' },
         intent: { type: 'string', enum: ['ask', 'task'], description: 'ask (default) or task (exactly one mention).' },
+        client_message_id: { type: 'string', description: 'Optional idempotency key; retry with the same value to avoid duplicate replies.' },
       },
       required: ['request_id', 'message'],
       additionalProperties: false,
@@ -1629,6 +1805,7 @@ export function apply(ctx, config = {}) {
         replyTo: args.request_id,
         mentions,
         intent,
+        id: args.client_message_id,
       });
       if (!ack.ok) return { status: 'failed', ...ack };
       if (entry) {
@@ -1669,9 +1846,17 @@ export function apply(ctx, config = {}) {
       const items = state.inbox.filter(item =>
         (!room || item.roomId === room.id) && (!args.unread_only || (!item.mine && !item.read)));
       const page = items.slice(0, limit);
+      const maxReadByRoom = new Map();
+      for (const item of page) {
+        if (!item.mine && item.roomId) {
+          maxReadByRoom.set(item.roomId, Math.max(maxReadByRoom.get(item.roomId) || 0, item.seq || 0));
+        }
+      }
       if (args.unread_only) {
         for (const item of page) item.read = true;
-        recountUnread();
+      }
+      for (const [roomId, seq] of maxReadByRoom) {
+        void markRead(roomId, seq);
       }
       const rooms = (room ? [room] : state.rooms.filter(item => item.joined)).map(item => ({
         id: item.id,
@@ -2052,7 +2237,9 @@ export function apply(ctx, config = {}) {
         sendJson(res, 400, { error: '缺少 op' });
         return;
       }
-      const result = await controlOp('room', op, body.payload || {});
+      const result = op === 'read'
+        ? await markRead(body.payload?.roomId, body.payload?.seq)
+        : await controlOp('room', op, body.payload || {});
       if (result.ok) {
         const list = await controlOp('room', 'list');
         if (list.ok && list.payload) applyRooms(list.payload.rooms);
